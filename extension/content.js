@@ -8227,6 +8227,21 @@
     // 严格校验标识：普通本地开发项目 (localhost:3000/5173 等) 绝不挂载任何东西！
     if (!launchEl) return;
 
+    // 向前兼容兜底：若当前电脑的本地 serve_pack.py 尚未升级重启（仍返回旧版 #ppf-feishu-launchpad），
+    // 但 URL 明确携带了 mode=batch / sites / accounts，由插件原地升级页面 DOM 为批量多端调度中心，照常一键全开！
+    const preUrlQs = new URLSearchParams(window.location.search || '');
+    const preMode = String(preUrlQs.get('mode') || '').trim().toLowerCase();
+    const isBatchByUrl =
+      location.pathname === '/batch' ||
+      ['batch', 'multi', 'all_pending', 'pending'].includes(preMode) ||
+      Boolean(String(preUrlQs.get('sites') || '').trim()) ||
+      Boolean(String(preUrlQs.get('accounts') || '').trim());
+    if (isBatchByUrl) {
+      const upgradedBatchEl = upgradeLegacyLaunchpadToBatchDom(launchEl, preUrlQs);
+      await handleBatchLaunchpad(upgradedBatchEl);
+      return;
+    }
+
     launchEl.setAttribute('data-ext-handled', '1');
     const msgEl = document.getElementById('ppf-sync-msg');
     const setLaunchMsg = (txt) => {
@@ -8540,6 +8555,129 @@
       effBId,
       pack: parsed,
     };
+  }
+
+  // 兼容旧版 serve_pack.py：当某台电脑未及时重启/升级本地桥接脚本时，由插件原地把旧版跳板页升级为批量多端调度页
+  function upgradeLegacyLaunchpadToBatchDom(legacyEl, urlQs) {
+    legacyEl.setAttribute('data-ext-handled', '1');
+    const folderHeading = legacyEl.querySelector('h1')?.textContent?.replace(/^📂\s*/, '').trim() || '';
+    const relPathText = legacyEl.querySelector('.path-sub')?.textContent?.replace(/^📍\s*/, '').trim() || '';
+    const metaDivs = Array.from(legacyEl.querySelectorAll('.meta > div')).map((d) => d.textContent || '');
+    const finderLine = (metaDivs.find((t) => t.includes('Finder') || t.includes('资源管理器') || t.includes('目录')) || '本地目录已就绪').replace(/^🖥️\s*/, '');
+    const packLine = (metaDivs.find((t) => t.includes('文案与配图')) || '本地发布包').replace(/^📄\s*文案与配图：/, '');
+
+    const qsDir = urlQs.get('dir') || urlQs.get('path') || '';
+    const qsBId = (urlQs.get('bid') || '').trim();
+    const qsProject = (urlQs.get('project') || urlQs.get('title') || '').trim();
+    const workSlug = legacyEl.getAttribute('data-work-slug') || extractWorkSlugFront(qsDir) || '';
+    const bRecordId = legacyEl.getAttribute('data-b-record-id') || qsBId || '';
+    const localMissing = legacyEl.getAttribute('data-local-missing') === '1';
+    const forceConfirm =
+      ['1', 'true', 'yes'].includes(String(urlQs.get('confirm') || '').trim().toLowerCase()) ||
+      ['0', 'false', 'no'].includes(String(urlQs.get('auto_open') || '1').trim().toLowerCase());
+    const explicitSites = String(urlQs.get('sites') || '')
+      .split(/[,，\s]+/)
+      .map((s) => s.trim())
+      .filter(Boolean);
+    const explicitAccounts = String(urlQs.get('accounts') || '')
+      .split(/[,，\n]+/)
+      .map((s) => s.trim())
+      .filter(Boolean);
+    const projectTitle = qsProject || folderHeading || workSlug || '多端批量发布';
+
+    const styleTag = document.createElement('style');
+    styleTag.textContent = `
+      * { box-sizing: border-box; margin: 0; padding: 0; font-family: -apple-system, BlinkMacSystemFont, "PingFang SC", "Microsoft YaHei", sans-serif; }
+      body { min-height: 100vh; background: #f4f6f9; color: #1f2329; padding: 28px 18px 48px; display: flex; justify-content: center; align-items: flex-start; }
+      .shell { width: 100%; max-width: 780px; background: #fff; border-radius: 16px; padding: 24px 26px; box-shadow: 0 12px 36px rgba(15,23,42,0.08); border: 1px solid rgba(31,35,41,0.08); display: flex; flex-direction: column; gap: 16px; }
+      .top-bar { display: flex; align-items: center; justify-content: space-between; gap: 12px; flex-wrap: wrap; }
+      .badge { display: inline-flex; align-items: center; gap: 6px; padding: 4px 11px; border-radius: 999px; background: ${localMissing ? '#d97706' : '#0f766e'}; color: #fff; font-size: 12px; font-weight: 700; }
+      .top-actions { display: flex; gap: 8px; flex-wrap: wrap; }
+      h1 { font-size: 20px; line-height: 1.35; color: #111827; }
+      .path-sub { font-size: 12px; color: #64748b; word-break: break-all; margin-top: 4px; }
+      .meta-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(210px, 1fr)); gap: 10px; background: #f8fafc; border: 1px solid #e2e8f0; border-radius: 12px; padding: 12px 14px; font-size: 12.5px; color: #475569; }
+      .meta-item strong { color: #0f172a; }
+      .status-banner { padding: 12px 14px; border-radius: 11px; font-size: 13.5px; font-weight: 600; display: flex; align-items: center; justify-content: space-between; gap: 12px; flex-wrap: wrap; background: #ecfdf5; color: #065f46; border: 1px solid #a7f3d0; }
+      .status-banner.warn { background: #fffbeb; color: #92400e; border-color: #fde68a; }
+      .status-banner.err { background: #fef2f2; color: #991b1b; border-color: #fecaca; }
+      .anomaly-list { display: flex; flex-direction: column; gap: 8px; }
+      .anomaly-card { padding: 10px 13px; border-radius: 10px; font-size: 12.5px; line-height: 1.55; border-left: 4px solid #d97706; background: #fffbeb; color: #78350f; }
+      .anomaly-card.err { border-left-color: #dc2626; background: #fef2f2; color: #7f1d1d; }
+      .anomaly-card.info { border-left-color: #0284c7; background: #f0f9ff; color: #0c4a6e; }
+      .anomaly-title { font-weight: 700; margin-bottom: 2px; }
+      .sec-hd { display: flex; align-items: center; justify-content: space-between; gap: 8px; flex-wrap: wrap; font-size: 13.5px; font-weight: 700; color: #1e293b; }
+      .sec-tools { display: flex; gap: 6px; flex-wrap: wrap; }
+      .task-list { display: flex; flex-direction: column; gap: 8px; }
+      .task-row { display: flex; flex-direction: column; gap: 8px; padding: 11px 13px; border-radius: 11px; border: 1px solid #e2e8f0; background: #fff; }
+      .task-row.is-selected { border-color: #0f766e; background: #f0fdfa; }
+      .task-row.is-warn { border-color: #f59e0b; background: #fffbeb; }
+      .task-row.is-done { opacity: 0.72; background: #f8fafc; }
+      .task-main { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }
+      .task-main input[type="checkbox"] { width: 17px; height: 17px; accent-color: #0f766e; cursor: pointer; flex-shrink: 0; }
+      .task-acct { font-weight: 700; font-size: 14px; color: #0f172a; }
+      .pill { display: inline-flex; align-items: center; padding: 2px 8px; border-radius: 999px; font-size: 11.5px; font-weight: 600; background: #e2e8f0; color: #334155; }
+      .pill.pending { background: #dcfce7; color: #166534; }
+      .pill.abnormal { background: #fee2e2; color: #991b1b; }
+      .pill.scheduled { background: #fef3c7; color: #92400e; }
+      .pill.published { background: #e2e8f0; color: #475569; }
+      .pill.conflict { background: #ffedd5; color: #9a3412; }
+      .task-url-row { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; padding-left: 27px; }
+      .task-url-input { flex: 1 1 280px; padding: 6px 9px; border-radius: 7px; border: 1px solid #cbd5e1; font-size: 12px; color: #334155; background: #fff; }
+      .task-plat-select { padding: 6px 8px; border-radius: 7px; border: 1px solid #cbd5e1; font-size: 12px; background: #fff; color: #1f2329; }
+      .btn { display: inline-flex; align-items: center; justify-content: center; gap: 5px; padding: 8px 14px; border-radius: 9px; border: 1px solid #cbd5e1; background: #fff; color: #1e293b; font-size: 13px; font-weight: 600; cursor: pointer; text-decoration: none; }
+      .btn:hover { background: #f1f5f9; }
+      .btn:disabled { opacity: 0.5; cursor: not-allowed; }
+      .btn-sm { padding: 5px 10px; font-size: 12px; border-radius: 7px; }
+      .btn-primary { background: #0f766e; color: #fff; border-color: transparent; }
+      .btn-accent { background: #ff2442; color: #fff; border-color: transparent; }
+      .footer-bar { display: flex; align-items: center; justify-content: space-between; gap: 12px; flex-wrap: wrap; padding-top: 12px; border-top: 1px solid #e2e8f0; }
+      .add-custom-box { display: flex; gap: 8px; flex-wrap: wrap; padding: 11px 13px; border-radius: 10px; background: #f8fafc; border: 1px dashed #cbd5e1; align-items: center; }
+      details summary { cursor: pointer; font-size: 12.5px; font-weight: 600; color: #475569; user-select: none; }
+      .chk-inline { display: inline-flex; align-items: center; gap: 6px; font-size: 12.5px; color: #475569; cursor: pointer; user-select: none; }
+    `;
+    document.head.appendChild(styleTag);
+    document.title = `多端批量发布 · ${projectTitle}`;
+
+    const shell = document.createElement('div');
+    shell.className = 'shell';
+    shell.id = 'ppf-batch-launchpad';
+    shell.setAttribute('data-mode', 'batch');
+    shell.setAttribute('data-project', projectTitle);
+    shell.setAttribute('data-work-slug', workSlug);
+    shell.setAttribute('data-b-record-id', bRecordId);
+    shell.setAttribute('data-local-missing', localMissing ? '1' : '0');
+    shell.setAttribute('data-force-confirm', forceConfirm ? '1' : '0');
+    shell.setAttribute('data-explicit-sites', JSON.stringify(explicitSites));
+    shell.setAttribute('data-explicit-accounts', JSON.stringify(explicitAccounts));
+    shell.setAttribute('data-fallback-platforms', '[]');
+    shell.innerHTML = `
+      <div class="top-bar">
+        <span class="badge">🚀 多端批量发布调度中心 · 插件兼容接管</span>
+        <div class="top-actions">
+          <button class="btn btn-sm" id="ppf-batch-finder-btn" type="button">📂 打开本地目录</button>
+          <button class="btn btn-sm" id="ppf-batch-refresh-btn" type="button">🔄 刷新飞书状态</button>
+          <button class="btn btn-sm" id="ppf-batch-options-btn" type="button">⚙️ 飞书与平台设置</button>
+        </div>
+      </div>
+      <div>
+        <h1 id="ppf-batch-title">📦 ${escapeHtml(projectTitle)}</h1>
+        <div class="path-sub" id="ppf-batch-sub">📍 ${escapeHtml(relPathText || workSlug)}</div>
+      </div>
+      <div class="meta-grid">
+        <div class="meta-item">🖥️ 目录定位：<strong>${escapeHtml(finderLine)}</strong></div>
+        <div class="meta-item">📄 发布包与配图：<strong>${escapeHtml(packLine)}</strong></div>
+        <div class="meta-item" id="ppf-batch-work-meta">📋 飞书作品状态：<strong>⏳ 正在查询...</strong></div>
+      </div>
+      <div class="status-banner" id="ppf-batch-status">
+        <span id="ppf-batch-status-text">⏳ 正在同步本地发布包并查询飞书未发布任务...</span>
+        <span id="ppf-batch-status-actions"></span>
+      </div>
+      <div id="ppf-batch-anomalies" class="anomaly-list"></div>
+      <div id="ppf-batch-body"></div>
+    `;
+    document.body.innerHTML = '';
+    document.body.appendChild(shell);
+    return shell;
   }
 
   // ==================== 多端批量发布中转调度页 (http://127.0.0.1:8765/open?mode=batch 或 /batch) ====================

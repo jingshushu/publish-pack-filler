@@ -1303,6 +1303,7 @@ def make_handler(state: BridgeState):
             if parsed_path in QUIET_POLL_PATHS:
                 return
             sys.stdout.write(f"[Bridge] {self.address_string()} - {fmt % args}\n")
+            sys.stdout.flush()
 
         def _send_cors_headers(self) -> None:
             origin = (self.headers.get("Origin") or "").strip()
@@ -2032,7 +2033,7 @@ def make_handler(state: BridgeState):
             self._send_json(
                 {
                     "service": "PublishPack Local File Bridge",
-                    "version": "2.0.0",
+                    "version": "2.6.0",
                     "status": "running",
                     "selfContained": True,
                     "workspaceRoot": str(state.workspace_root),
