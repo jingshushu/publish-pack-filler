@@ -2,7 +2,7 @@
 <html lang="zh-CN">
 <head>
   <meta charset="UTF-8" />
-  <title>全平台半自动发布助手 · 飞书直连与跨设备配置 (v2.2)</title>
+  <title>全平台半自动发布助手 · 飞书直连与跨设备配置 (v2.6)</title>
   <style>
     * { box-sizing: border-box; margin: 0; padding: 0; font-family: -apple-system, BlinkMacSystemFont, "PingFang SC", "Microsoft YaHei", sans-serif; }
     body { background: #f5f6f8; color: #1f2329; padding: 28px 16px 60px; font-size: 13.5px; line-height: 1.55; }
@@ -42,7 +42,7 @@
       <h1><span class="dot"></span><span>全平台半自动发布助手 · 飞书直连与跨设备配置</span></h1>
       <div class="row" style="gap:8px;">
         <button id="btn-open-feedback" style="padding:5px 11px; font-size:12.5px;" title="提交问题反馈或功能建议（免登录，自动附带匿名版本号与配置状态）">💬 问题反馈与建议</button>
-        <span class="ver" id="ext-ver">v2.2.0 · 零本地依赖</span>
+        <span class="ver" id="ext-ver">v2.6.0 · 零本地依赖</span>
       </div>
     </div>
 
@@ -124,7 +124,42 @@
       </div>
     </div>
 
-    <!-- 卡片 3：表结构与字段映射（面向任意团队/其他产品的通用自定义能力） -->
+    <!-- 卡片 3：多端批量发布与自定义平台扩展 -->
+    <div class="card">
+      <h2><span>🚀 多端批量发布与自定义平台扩展（兼容未来新平台）</span></h2>
+      <div class="desc">
+        点击飞书「B 内容运营表」的 <code>PC一键多端发布</code> 链接时，插件会自动查询该作品全部未发布任务并一次性打开各平台后台（每个标签页独立绑定对应 C 表记录，零串台）；遇到异常时自动停留在中转页由你勾选处理。
+      </div>
+
+      <div class="grid2">
+        <label class="field">
+          <span>批量打开行为</span>
+          <select id="batch-confirm-always">
+            <option value="0">⚡ 无异常极速自动打开，遇到异常自动停留中转页选择（推荐）</option>
+            <option value="1">🧭 每次都在中转页先预览勾选，确认后再打开</option>
+          </select>
+        </label>
+        <label class="field">
+          <span>单次全自动打开最大标签页上限（超出时停留确认）</span>
+          <input type="number" id="batch-max-auto-tabs" min="1" max="20" step="1" value="6" />
+        </label>
+      </div>
+
+      <div style="display:flex; flex-direction:column; gap:8px; padding-top:6px; border-top:1px dashed rgba(31,35,41,0.12);">
+        <div style="font-size:12.5px; font-weight:700; color:#4e5969;">🧩 自定义 / 覆盖平台发布页链接（支持任意未来新增平台，随 PPF2 配置码跨电脑同步）</div>
+        <div class="desc">
+          优先级：飞书 Z3 账号表「发布页链接」列 ＞ 此处自定义映射 ＞ 内置平台库（抖音/视频号/小红书/B站/快手/公众号/知乎/微博/YouTube/今日头条/百家号/得物）。
+        </div>
+        <div id="custom-platforms-list" style="display:flex; flex-direction:column; gap:6px;"></div>
+        <div class="row">
+          <input type="text" id="new-plat-key" placeholder="平台名或账号关键词（如 TikTok / 小红书·图文）" style="flex:1 1 180px;" />
+          <input type="text" id="new-plat-url" placeholder="发布页 URL（如 https://www.tiktok.com/tiktokstudio/upload）" style="flex:2 1 280px;" />
+          <button type="button" id="btn-add-custom-plat">➕ 添加/更新</button>
+        </div>
+      </div>
+    </div>
+
+    <!-- 卡片 4：表结构与字段映射（面向任意团队/其他产品的通用自定义能力） -->
     <div class="card">
       <details id="advanced-details">
         <summary>🗂️ 数据表与字段映射（已支持自动识别，其他产品/不同表头可在此自由映射）</summary>
@@ -178,6 +213,7 @@
             <label class="field"><span>发布表 · 实发正文列</span><input type="text" id="fm-pub-body" /></label>
             <label class="field"><span>发布表 · 话题标签列</span><input type="text" id="fm-pub-tags" /></label>
             <label class="field"><span>发布表 · 线上链接列</span><input type="text" id="fm-pub-url" /></label>
+            <label class="field"><span>账号表 · 自定义发布页链接列</span><input type="text" id="fm-acc-publish-url" /></label>
           </div>
 
           <div class="grid3">

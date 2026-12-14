@@ -701,7 +701,7 @@ for (const key of ['所属产品', '产品代号', '产品形态', '版本号', 
 assert.equal(fbUrl.searchParams.get('prefill_所属产品'), '全平台发布助手');
 assert.equal(fbUrl.searchParams.get('prefill_产品代号'), 'publish-pack-filler');
 assert.equal(fbUrl.searchParams.get('prefill_产品形态'), '浏览器插件');
-assert.equal(fbUrl.searchParams.get('prefill_版本号'), '2.5.5');
+assert.equal(fbUrl.searchParams.get('prefill_版本号'), '2.6.0');
 assert.equal(
   fbUrl.searchParams.get('prefill_页面路径'),
   '[小红书发布页] https://creator.xiaohongshu.com/publish/publish',
@@ -748,6 +748,7 @@ const ccFetchTasksBtn = ccShadow.getElementById('ppf-cc-fetch-tasks-btn');
 await ccFetchTasksBtn.onclick();
 const ccHtmlWithTasks = ccShadow.children.map((c) => c.innerHTML).join('\n');
 assert.ok(ccHtmlWithTasks.includes('待发 1 · 已发 1'), '点击获取发布任务后必须展示待发与已发计数');
+assert.ok(ccHtmlWithTasks.includes('mode=batch') && ccHtmlWithTasks.includes('一键全开 (1)'), '待发任务>=1时必须提供「🚀 一键全开」批量入口');
 assert.ok(ccHtmlWithTasks.includes('ppf-cc-refresh-tasks-btn'), '任务列表旁必须提供「刷新任务」按钮');
 assert.ok(ccHtmlWithTasks.includes('ppf-cc-pill is-done') && ccHtmlWithTasks.includes('✓ 小红书·靖蜀黍 (已发布)'), '已发布渠道必须置灰显示');
 assert.ok(ccHtmlWithTasks.includes('🚀 B站·靖蜀黍'), '未发布渠道保持高亮可点击去发布');

@@ -64,6 +64,9 @@ const {
   syncPrePublishToFeishu,
   queryFeishuReviewQueue,
   approveWorkReviewInFeishu,
+  queryFeishuBatchPublishPlan,
+  saveCustomPlatformMapping,
+  resolvePlatformTarget,
   buildCTasksMapByBId,
 } = sandbox.self.PPFFeishuClient;
 
@@ -754,4 +757,148 @@ assert.ok(
   `排期安全提示必须显式展示最近已定时《015｜贵阳》及 6h 间隔，实际为：${radarScheduledAfterGuiyang.summary}`
 );
 
-console.log('✅ All Feishu pure-JS client, 429 retry + anti-duplicate + Weixin match + future schedule radar tests passed!');
+// ==================== Test 11: 可扩展平台三级解析（Z3列 > customPlatforms > 内置库）与私域隔离 ====================
+const resZ3Override = resolvePlatformTarget({
+  platformRaw: '小红书',
+  accountName: '小红书·万物有数',
+  z3PublishUrl: 'https://custom.xhs.internal/publish',
+  customPlatforms: { 小红书: 'https://override.xhs/publish' },
+});
+assert.equal(resZ3Override.resolved, true);
+assert.equal(resZ3Override.source, 'z3_field');
+assert.equal(resZ3Override.publishUrl, 'https://custom.xhs.internal/publish');
+
+const resCustomNew = resolvePlatformTarget({
+  platformRaw: 'TikTok',
+  accountName: 'TikTok·Global',
+  customPlatforms: { TikTok: 'https://www.tiktok.com/tiktokstudio/upload' },
+});
+assert.equal(resCustomNew.resolved, true);
+assert.equal(resCustomNew.source, 'custom_config');
+assert.equal(resCustomNew.publishUrl, 'https://www.tiktok.com/tiktokstudio/upload');
+
+const resXhsImage = resolvePlatformTarget({
+  platformRaw: '小红书',
+  accountName: '小红书·万物有数',
+  contentType: 'image_post',
+});
+assert.equal(resXhsImage.resolved, true);
+assert.ok(resXhsImage.publishUrl.includes('target=image'), '图文内容小红书必须自动切换至图文发布入口');
+
+const resWechatPriv = resolvePlatformTarget({
+  platformRaw: '微信',
+  accountName: '微信·靖ss',
+});
+assert.equal(resWechatPriv.resolved, false);
+assert.equal(resWechatPriv.noWebPublish, true, '微信私域号必须标记为无 PC 网页后台，绝不误匹配为视频号');
+
+const resUnknownPlat = resolvePlatformTarget({
+  platformRaw: '某未来新平台',
+  accountName: '某未来新平台·靖蜀黍',
+});
+assert.equal(resUnknownPlat.resolved, false);
+assert.equal(resUnknownPlat.noWebPublish, false, '未知未来平台应交由中转页提示用户选择或填写链接');
+
+// PPF2 配置码携带 customPlatforms 与 batchConfirmAlways 完整往返
+const batchCfgCode = exportFeishuConfigCode(
+  {
+    ...sampleCfg,
+    batchConfirmAlways: true,
+    batchMaxAutoTabs: 8,
+    customPlatforms: { TikTok: 'https://www.tiktok.com/tiktokstudio/upload' },
+  },
+  { includeSecret: false }
+);
+const restoredBatchCfg = importFeishuConfigCode(batchCfgCode);
+assert.equal(restoredBatchCfg.batchConfirmAlways, true);
+assert.equal(restoredBatchCfg.batchMaxAutoTabs, 8);
+assert.equal(restoredBatchCfg.customPlatforms.TikTok, 'https://www.tiktok.com/tiktokstudio/upload');
+
+// ==================== Test 12: queryFeishuBatchPublishPlan 批量调度与全场景异常拦截 ====================
+await saveFeishuConfig({
+  authType: 'personal_token',
+  apiDomain: 'https://open.feishu.cn',
+  personalBaseToken: 'pt-batch-test',
+  baseToken: 'bascnBatchTest',
+  schemaMode: 'multi_table',
+  batchConfirmAlways: false,
+  batchMaxAutoTabs: 6,
+  customPlatforms: {},
+  tables: {
+    accounts: 'tblAccBatch',
+    works: 'tblWorkBatch',
+    publishes: 'tblPubBatch',
+  },
+});
+
+const mockBatchZ3 = [
+  { record_id: 'recAccDy', fields: { 账号名称: '抖音·万物有数', 平台: '抖音', 所属品牌: '万物皆有数', 账号状态: 'Z310运营中' } },
+  { record_id: 'recAccXhs1', fields: { 账号名称: '小红书·万物有数', 平台: '小红书', 所属品牌: '万物皆有数', 账号状态: 'Z310运营中' } },
+  { record_id: 'recAccXhs2', fields: { 账号名称: '小红书·万物二号', 平台: '小红书', 所属品牌: '万物皆有数', 账号状态: 'Z310运营中' } },
+  { record_id: 'recAccBili', fields: { 账号名称: 'B站·万物有数', 平台: 'B站', 所属品牌: '万物皆有数', 账号状态: 'Z310运营中' } },
+  { record_id: 'recAccNewPlat', fields: { 账号名称: '红果短剧·万物有数', 平台: '红果短剧', 所属品牌: '万物皆有数', 账号状态: 'Z310运营中' } },
+];
+const mockBatchB = [
+  { record_id: 'recB_Clean', fields: { 选题方向: '030｜正常待发作品', 本地作品目录: '20261214_正常待发', 状态: 'B12等待发布至平台', 所属品牌: '万物皆有数' } },
+  { record_id: 'recB_MixedAnom', fields: { 选题方向: '031｜含异常与新平台', 本地作品目录: '20261214_异常混合', 状态: 'B12等待发布至平台', 所属品牌: '万物皆有数' } },
+  { record_id: 'recB_Unapproved', fields: { 选题方向: '032｜未审片作品', 本地作品目录: '20261214_未审片', 状态: 'B11待审核', 所属品牌: '万物皆有数' } },
+];
+const mockBatchC = [
+  // recB_Clean: 2 待发 (抖音 + B站) + 1 已发 (小红书) -> 应自动全开那 2 个未发平台!
+  { record_id: 'recC_Clean_Dy', fields: { 发布编号: 'C00501', 内容运营表: [{ id: 'recB_Clean' }], 分发账号: [{ id: 'recAccDy' }], 状态: 'C00未发布' } },
+  { record_id: 'recC_Clean_Bili', fields: { 发布编号: 'C00502', 内容运营表: [{ id: 'recB_Clean' }], 分发账号: [{ id: 'recAccBili' }], 状态: 'C00未发布' } },
+  { record_id: 'recC_Clean_Xhs', fields: { 发布编号: 'C00503', 内容运营表: [{ id: 'recB_Clean' }], 分发账号: [{ id: 'recAccXhs1' }], 状态: 'C21已发布', 真实发布日期: Date.now() - 3600_000 } },
+  // recB_MixedAnom: 2个小红书同平台冲突 + 1个未知新平台(红果短剧) + 1个C24发布隐藏异常
+  { record_id: 'recC_Anom_Xhs1', fields: { 发布编号: 'C00511', 内容运营表: [{ id: 'recB_MixedAnom' }], 分发账号: [{ id: 'recAccXhs1' }], 状态: 'C00未发布' } },
+  { record_id: 'recC_Anom_Xhs2', fields: { 发布编号: 'C00512', 内容运营表: [{ id: 'recB_MixedAnom' }], 分发账号: [{ id: 'recAccXhs2' }], 状态: 'C00未发布' } },
+  { record_id: 'recC_Anom_New', fields: { 发布编号: 'C00513', 内容运营表: [{ id: 'recB_MixedAnom' }], 分发账号: [{ id: 'recAccNewPlat' }], 状态: 'C00未发布' } },
+  { record_id: 'recC_Anom_Hide', fields: { 发布编号: 'C00514', 内容运营表: [{ id: 'recB_MixedAnom' }], 分发账号: [{ id: 'recAccDy' }], 状态: 'C24发布隐藏中' } },
+];
+
+sandbox.fetch = async (url) => {
+  if (url.includes('/tables/tblAccBatch/records')) {
+    return { ok: true, status: 200, json: async () => ({ code: 0, data: { items: mockBatchZ3 } }) };
+  }
+  if (url.includes('/tables/tblWorkBatch/records')) {
+    return { ok: true, status: 200, json: async () => ({ code: 0, data: { items: mockBatchB } }) };
+  }
+  if (url.includes('/tables/tblPubBatch/records')) {
+    return { ok: true, status: 200, json: async () => ({ code: 0, data: { items: mockBatchC } }) };
+  }
+  throw new Error(`Unexpected URL in Test 12: ${url}`);
+};
+
+// 12a) 正常待发：仅默认勾选 2 个未发平台，不勾选已发小红书，且 recommendedAction === 'auto_open'
+const planClean = await queryFeishuBatchPublishPlan({ bRecordId: 'recB_Clean', forceRefresh: true });
+assert.equal(planClean.recommendedAction, 'auto_open');
+assert.equal(planClean.counts.pending, 2);
+assert.equal(planClean.counts.published, 1);
+assert.equal(planClean.counts.defaultSelected, 2);
+const cleanSelectedKeys = Array.from(planClean.tasks.filter((t) => t.defaultSelected).map((t) => t.platformKey));
+assert.deepEqual(cleanSelectedKeys, ['douyin', 'bilibili']);
+
+// 12b) 异常混合：同时检出 UNRESOLVED_PLATFORM、DUPLICATE_PLATFORM_ACCOUNTS、ABNORMAL_TASKS_PRESENT，必须暂停给用户在中转页选择
+const planAnom = await queryFeishuBatchPublishPlan({ bRecordId: 'recB_MixedAnom', forceRefresh: false });
+assert.equal(planAnom.recommendedAction, 'manual_select');
+const anomCodes = new Set(planAnom.anomalies.map((a) => a.code));
+assert.ok(anomCodes.has('UNRESOLVED_PLATFORM'), '必须检出未知新平台异常');
+assert.ok(anomCodes.has('DUPLICATE_PLATFORM_ACCOUNTS'), '必须检出同平台多账号 Cookie 冲突');
+assert.ok(anomCodes.has('ABNORMAL_TASKS_PRESENT'), '必须检出 C24 发布隐藏异常');
+const xhsTasks = planAnom.tasks.filter((t) => t.platformKey === 'xiaohongshu');
+assert.equal(xhsTasks.filter((t) => t.defaultSelected).length, 1, '同平台多账号时默认只勾选第 1 个，防止串号');
+
+// 12c) 通过 saveCustomPlatformMapping 记住「红果短剧」后重新查询，该任务自动变为 resolved=true 且 defaultSelected=true
+await saveCustomPlatformMapping({ key: '红果短剧', url: 'https://creator.hongguo.example.com/publish' });
+const planAfterSave = await queryFeishuBatchPublishPlan({ bRecordId: 'recB_MixedAnom', forceRefresh: true });
+const newPlatTask = planAfterSave.tasks.find((t) => t.cRecordId === 'recC_Anom_New');
+assert.equal(newPlatTask?.resolved, true);
+assert.equal(newPlatTask?.publishUrl, 'https://creator.hongguo.example.com/publish');
+assert.equal(newPlatTask?.defaultSelected, true);
+
+// 12d) 未审片作品（B11待审核）：必须拦截暂停并提示 WORK_NOT_APPROVED + 附带品牌运营中账号供需要时选择
+const planUnapproved = await queryFeishuBatchPublishPlan({ bRecordId: 'recB_Unapproved', forceRefresh: false });
+assert.equal(planUnapproved.recommendedAction, 'manual_select');
+assert.ok(planUnapproved.anomalies.some((a) => a.code === 'WORK_NOT_APPROVED'));
+assert.ok(planUnapproved.suggestedBrandAccounts.length >= 3);
+
+console.log('✅ All Feishu pure-JS client, 429 retry + anti-duplicate + Weixin match + future schedule radar + batch publish plan tests passed!');

@@ -1,11 +1,11 @@
-// Background Service Worker (Manifest V3 · v2.5.5)
+// Background Service Worker (Manifest V3 · v2.6.0)
 // 1. 内置纯 JS 飞书/Lark OpenAPI 直连引擎 (feishu_client.js)，零本地 Python/CLI 强依赖，跨设备 5 秒激活。
 // 2. 在扩展后台进程代理可选本地桥接请求 (127.0.0.1:8765)，与创作者中心网页网络栈彻底物理隔离。
 // 3. 内置四端创作者数据中心采集指令接收器与下载瞬间标准重命名。
 
 'use strict';
 
-importScripts('feishu_client.js?v=2.5.5');
+importScripts('feishu_client.js?v=2.6.0');
 
 const BRIDGE_BASE = 'http://127.0.0.1:8765';
 const DATA_CENTER_URLS = {
@@ -63,6 +63,66 @@ let recentGenericDataCount = { ts: 0, count: 0 };
 let recentCreatorDownloads = [];
 const managedCreatorDownloadIds = new Set();
 let autoArchiveTimer = null;
+
+// 标签页级精准发布上下文映射（多平台批量打开时每个 Tab 独立绑定对应 C 记录与账号，彻底防串台）
+const TAB_CONTEXT_STORAGE_KEY = 'ppf_tab_contexts_v1';
+const TAB_CONTEXT_TTL_MS = 12 * 3600 * 1000;
+
+async function loadTabContextMap() {
+  try {
+    const res = await chrome.storage.local.get(TAB_CONTEXT_STORAGE_KEY);
+    const raw = res?.[TAB_CONTEXT_STORAGE_KEY];
+    const map = raw && typeof raw === 'object' ? { ...raw } : {};
+    const now = Date.now();
+    let pruned = false;
+    for (const [k, v] of Object.entries(map)) {
+      if (!v || typeof v !== 'object' || now - Number(v.createdAt || 0) > TAB_CONTEXT_TTL_MS) {
+        delete map[k];
+        pruned = true;
+      }
+    }
+    if (pruned) {
+      await chrome.storage.local.set({ [TAB_CONTEXT_STORAGE_KEY]: map }).catch(() => {});
+    }
+    return map;
+  } catch {
+    return {};
+  }
+}
+
+async function saveTabContextEntries(entries = []) {
+  if (!entries.length) return;
+  try {
+    const map = await loadTabContextMap();
+    const now = Date.now();
+    for (const { tabId, context } of entries) {
+      if (typeof tabId !== 'number' || !context) continue;
+      map[String(tabId)] = { ...context, createdAt: now };
+    }
+    await chrome.storage.local.set({ [TAB_CONTEXT_STORAGE_KEY]: map });
+  } catch {
+    // ignore
+  }
+}
+
+async function deleteTabContext(tabId) {
+  if (typeof tabId !== 'number') return;
+  try {
+    const map = await loadTabContextMap();
+    if (String(tabId) in map) {
+      delete map[String(tabId)];
+      await chrome.storage.local.set({ [TAB_CONTEXT_STORAGE_KEY]: map });
+    }
+  } catch {
+    // ignore
+  }
+}
+
+if (chrome.tabs && chrome.tabs.onRemoved) {
+  chrome.tabs.onRemoved.addListener((tabId) => {
+    deleteTabContext(tabId);
+  });
+}
 
 chrome.storage.local.get('ppf_last_accounts_by_plat_v1', (res) => {
   try {
@@ -426,6 +486,32 @@ chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
     return true;
   }
 
+  if (msg.type === 'PPF_FEISHU_QUERY_BATCH_PLAN') {
+    self.PPFFeishuClient.queryFeishuBatchPublishPlan(msg.params || {})
+      .then((data) => sendResponse({ ok: true, data }))
+      .catch((err) => sendResponse({ ok: false, error: String(err?.message || err) }));
+    return true;
+  }
+
+  if (msg.type === 'PPF_FEISHU_SAVE_PLATFORM_URL') {
+    self.PPFFeishuClient.saveCustomPlatformMapping(msg.payload || {})
+      .then((data) => sendResponse({ ok: true, data }))
+      .catch((err) => sendResponse({ ok: false, error: String(err?.message || err) }));
+    return true;
+  }
+
+  if (msg.type === 'PPF_GET_TAB_CONTEXT') {
+    const tabId = _sender?.tab?.id;
+    if (typeof tabId !== 'number') {
+      sendResponse({ ok: true, context: null });
+      return false;
+    }
+    loadTabContextMap()
+      .then((map) => sendResponse({ ok: true, context: map[String(tabId)] || null }))
+      .catch(() => sendResponse({ ok: true, context: null }));
+    return true;
+  }
+
   if (msg.type === 'PPF_BRIDGE_PREPARE_REVIEW') {
     const qs = new URLSearchParams({
       dir: String(msg.dir || '').trim(),
@@ -587,16 +673,80 @@ chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
     return true;
   }
 
+  if (msg.type === 'PPF_OPEN_BATCH_TABS' && Array.isArray(msg.tasks) && msg.tasks.length > 0) {
+    const baseIndex = _sender?.tab?.index;
+    const launchTabId = _sender?.tab?.id;
+    const closeLaunchTab = msg.closeLaunchTab !== false;
+    const validTasks = msg.tasks.filter((t) => t && /^https?:\/\//i.test(String(t.url || '').trim()));
+    if (!validTasks.length) {
+      sendResponse({ ok: false, error: '没有可打开的有效发布页链接' });
+      return false;
+    }
+    (async () => {
+      const createdEntries = [];
+      const opened = [];
+      const failed = [];
+      for (let i = 0; i < validTasks.length; i++) {
+        const task = validTasks[i];
+        const createProps = { url: String(task.url).trim(), active: i === 0 };
+        if (typeof baseIndex === 'number') {
+          createProps.index = baseIndex + i + 1;
+        }
+        try {
+          const tab = await chrome.tabs.create(createProps);
+          if (tab && typeof tab.id === 'number') {
+            createdEntries.push({
+              tabId: tab.id,
+              context: {
+                platformKey: String(task.platformKey || '').trim(),
+                platformCn: String(task.platformCn || '').trim(),
+                accountName: String(task.accountName || '').trim(),
+                accountRecordId: String(task.accountRecordId || '').trim(),
+                bRecordId: String(task.bRecordId || '').trim(),
+                cRecordId: String(task.cRecordId || '').trim(),
+                cSerialNo: String(task.cSerialNo || '').trim(),
+                workSlug: String(task.workSlug || '').trim(),
+                workTitle: String(task.workTitle || '').trim(),
+              },
+            });
+            opened.push({ tabId: tab.id, url: createProps.url, accountName: task.accountName || '' });
+          }
+        } catch (err) {
+          failed.push({ url: createProps.url, accountName: task.accountName || '', error: String(err?.message || err) });
+        }
+      }
+      if (createdEntries.length > 0) {
+        await saveTabContextEntries(createdEntries);
+      }
+      if (closeLaunchTab && opened.length > 0 && failed.length === 0 && typeof launchTabId === 'number') {
+        try {
+          await chrome.tabs.remove(launchTabId);
+        } catch {
+          // ignore
+        }
+      }
+      sendResponse({ ok: true, openedCount: opened.length, failedCount: failed.length, opened, failed });
+    })().catch((err) => sendResponse({ ok: false, error: String(err?.message || err) }));
+    return true;
+  }
+
   if (msg.type === 'PPF_NAVIGATE_CLEAN_TABS' && Array.isArray(msg.urls) && msg.urls.length > 0) {
     const baseIndex = _sender?.tab?.index;
     const launchTabId = _sender?.tab?.id;
     (async () => {
+      const createdEntries = [];
       for (let i = 0; i < msg.urls.length; i++) {
         const createProps = { url: msg.urls[i], active: i === 0 };
         if (typeof baseIndex === 'number') {
           createProps.index = baseIndex + i + 1;
         }
-        await chrome.tabs.create(createProps);
+        const tab = await chrome.tabs.create(createProps);
+        if (tab && typeof tab.id === 'number' && msg.tabContext) {
+          createdEntries.push({ tabId: tab.id, context: msg.tabContext });
+        }
+      }
+      if (createdEntries.length > 0) {
+        await saveTabContextEntries(createdEntries);
       }
       if (typeof launchTabId === 'number') {
         try {

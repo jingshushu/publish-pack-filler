@@ -61,6 +61,11 @@ SITE_URLS: dict[str, tuple[str, str]] = {
     "weibo": ("微博", "https://weibo.com/"),
     "yt": ("YouTube Studio", "https://studio.youtube.com/"),
     "youtube": ("YouTube Studio", "https://studio.youtube.com/"),
+    "tt": ("今日头条", "https://mp.toutiao.com/profile_v4/xigua/upload-video"),
+    "toutiao": ("今日头条", "https://mp.toutiao.com/profile_v4/xigua/upload-video"),
+    "bjh": ("百家号", "https://baijiahao.baidu.com/builder/rc/edit?type=videoV2"),
+    "baijiahao": ("百家号", "https://baijiahao.baidu.com/builder/rc/edit?type=videoV2"),
+    "dewu": ("得物", "https://creator.dewu.com/"),
     "cutcheck": ("Cutcheck 在线审片", "https://cutcheck-alpha.vercel.app"),
 }
 
@@ -81,7 +86,60 @@ PLATFORM_KEYWORD_RULES: list[tuple[tuple[str, ...], str]] = [
     (("知乎", "zhihu"), "zhihu"),
     (("微博", "weibo"), "weibo"),
     (("youtube", "油管"), "yt"),
+    (("今日头条", "头条号", "西瓜视频", "toutiao"), "tt"),
+    (("百家号", "baijiahao"), "bjh"),
+    (("得物", "dewu"), "dewu"),
 ]
+
+CANONICAL_BATCH_PLATFORMS: list[dict[str, str]] = [
+    {"key": "douyin", "shortKey": "dy", "cn": "抖音", "icon": "🎵", "url": "https://creator.douyin.com/creator-micro/content/upload"},
+    {"key": "weixin", "shortKey": "wx", "cn": "视频号", "icon": "💚", "url": "https://channels.weixin.qq.com/platform/post/create"},
+    {"key": "xiaohongshu", "shortKey": "xhs", "cn": "小红书", "icon": "📕", "url": "https://creator.xiaohongshu.com/publish/publish?source=official&from=menu&target=video"},
+    {"key": "bilibili", "shortKey": "bili", "cn": "B站", "icon": "📺", "url": "https://member.bilibili.com/platform/upload/video/frame"},
+    {"key": "kuaishou", "shortKey": "ks", "cn": "快手", "icon": "⚡", "url": "https://cp.kuaishou.com/article/publish/video"},
+    {"key": "weixin_mp", "shortKey": "mp", "cn": "公众号", "icon": "📰", "url": "https://mp.weixin.qq.com/"},
+    {"key": "zhihu", "shortKey": "zhihu", "cn": "知乎", "icon": "📘", "url": "https://zhuanlan.zhihu.com/write"},
+    {"key": "weibo", "shortKey": "weibo", "cn": "微博", "icon": "🔴", "url": "https://weibo.com/"},
+    {"key": "youtube", "shortKey": "yt", "cn": "YouTube", "icon": "▶️", "url": "https://studio.youtube.com/"},
+    {"key": "toutiao", "shortKey": "tt", "cn": "今日头条", "icon": "🗞️", "url": "https://mp.toutiao.com/profile_v4/xigua/upload-video"},
+    {"key": "baijiahao", "shortKey": "bjh", "cn": "百家号", "icon": "🐾", "url": "https://baijiahao.baidu.com/builder/rc/edit?type=videoV2"},
+    {"key": "dewu", "shortKey": "dewu", "cn": "得物", "icon": "👟", "url": "https://creator.dewu.com/"},
+]
+
+
+def get_effective_batch_platforms(raw_cfg: dict | None = None) -> list[dict[str, str]]:
+    """合并内置平台列表与 .bridge.local.json 中的 customSiteUrls，实现零代码扩展新平台。"""
+    items = [dict(p) for p in CANONICAL_BATCH_PLATFORMS]
+    custom_map = (raw_cfg or {}).get("customSiteUrls")
+    if isinstance(custom_map, dict):
+        by_short = {p["shortKey"].lower(): p for p in items}
+        by_cn = {p["cn"].lower(): p for p in items}
+        for k, v in custom_map.items():
+            key_str = str(k or "").strip()
+            if not key_str:
+                continue
+            if isinstance(v, str) and v.strip().startswith(("http://", "https://")):
+                cn_label, url_str = key_str, v.strip()
+            elif isinstance(v, (list, tuple)) and len(v) >= 2 and str(v[1]).strip().startswith(("http://", "https://")):
+                cn_label, url_str = str(v[0]).strip() or key_str, str(v[1]).strip()
+            elif isinstance(v, dict) and str(v.get("url") or "").strip().startswith(("http://", "https://")):
+                cn_label, url_str = str(v.get("name") or key_str).strip(), str(v["url"]).strip()
+            else:
+                continue
+            hit = by_short.get(key_str.lower()) or by_cn.get(cn_label.lower())
+            if hit:
+                hit["url"] = url_str
+            else:
+                items.append(
+                    {
+                        "key": f"custom_{re.sub(r'[^0-9a-zA-Z\u4e00-\u9fa5]+', '_', key_str.lower())}",
+                        "shortKey": key_str.lower(),
+                        "cn": cn_label,
+                        "icon": "🧩",
+                        "url": url_str,
+                    }
+                )
+    return items
 
 ALL_FOUR_URLS = [
     "https://creator.douyin.com/creator-micro/content/upload",
@@ -981,6 +1039,198 @@ def build_launchpad_html(
 </html>"""
 
 
+def build_batch_launchpad_html(
+    *,
+    folder_label: str,
+    resolved_rel_path: str,
+    pack_file_name: str,
+    cover_count: int,
+    finder_msg: str,
+    project_title: str,
+    work_slug: str,
+    b_record_id: str,
+    local_missing: bool,
+    pack_version: str,
+    explicit_sites: list[str],
+    explicit_accounts: list[str],
+    force_confirm: bool,
+    fallback_platforms: list[dict[str, str]],
+) -> str:
+    esc_folder = html.escape(folder_label)
+    esc_rel = html.escape(resolved_rel_path)
+    esc_project = html.escape(project_title or folder_label or work_slug or "多端批量发布")
+    esc_pack = html.escape(
+        "☁️ 本机未同步，将由插件自动拉取飞书云端兜底文案"
+        if local_missing
+        else (pack_file_name or "仅定位视频与目录")
+    )
+    esc_finder = html.escape(finder_msg)
+    sites_json = json.dumps(explicit_sites, ensure_ascii=False)
+    accounts_json = json.dumps(explicit_accounts, ensure_ascii=False)
+    platforms_json = json.dumps(fallback_platforms, ensure_ascii=False)
+
+    badge_color = "#d97706" if local_missing else "#0f766e"
+    badge_text = "☁️ 多端批量发布 · 飞书云端兜底模式" if local_missing else "🚀 多端批量发布调度中心 · Publish Pack Filler"
+
+    return f"""<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="referrer" content="no-referrer" />
+  <title>多端批量发布 · {esc_project}</title>
+  <style>
+    * {{ box-sizing: border-box; margin: 0; padding: 0; font-family: -apple-system, BlinkMacSystemFont, "PingFang SC", "Microsoft YaHei", sans-serif; }}
+    body {{ min-height: 100vh; background: #f4f6f9; color: #1f2329; padding: 28px 18px 48px; display: flex; justify-content: center; align-items: flex-start; }}
+    .shell {{ width: 100%; max-width: 780px; background: #fff; border-radius: 16px; padding: 24px 26px; box-shadow: 0 12px 36px rgba(15,23,42,0.08); border: 1px solid rgba(31,35,41,0.08); display: flex; flex-direction: column; gap: 16px; }}
+    .top-bar {{ display: flex; align-items: center; justify-content: space-between; gap: 12px; flex-wrap: wrap; }}
+    .badge {{ display: inline-flex; align-items: center; gap: 6px; padding: 4px 11px; border-radius: 999px; background: {badge_color}; color: #fff; font-size: 12px; font-weight: 700; }}
+    .top-actions {{ display: flex; gap: 8px; flex-wrap: wrap; }}
+    h1 {{ font-size: 20px; line-height: 1.35; color: #111827; }}
+    .path-sub {{ font-size: 12px; color: #64748b; word-break: break-all; margin-top: 4px; }}
+    .meta-grid {{ display: grid; grid-template-columns: repeat(auto-fit, minmax(210px, 1fr)); gap: 10px; background: #f8fafc; border: 1px solid #e2e8f0; border-radius: 12px; padding: 12px 14px; font-size: 12.5px; color: #475569; }}
+    .meta-item strong {{ color: #0f172a; }}
+    .status-banner {{ padding: 12px 14px; border-radius: 11px; font-size: 13.5px; font-weight: 600; display: flex; align-items: center; justify-content: space-between; gap: 12px; flex-wrap: wrap; background: #ecfdf5; color: #065f46; border: 1px solid #a7f3d0; }}
+    .status-banner.warn {{ background: #fffbeb; color: #92400e; border-color: #fde68a; }}
+    .status-banner.err {{ background: #fef2f2; color: #991b1b; border-color: #fecaca; }}
+    .anomaly-list {{ display: flex; flex-direction: column; gap: 8px; }}
+    .anomaly-card {{ padding: 10px 13px; border-radius: 10px; font-size: 12.5px; line-height: 1.55; border-left: 4px solid #d97706; background: #fffbeb; color: #78350f; }}
+    .anomaly-card.err {{ border-left-color: #dc2626; background: #fef2f2; color: #7f1d1d; }}
+    .anomaly-card.info {{ border-left-color: #0284c7; background: #f0f9ff; color: #0c4a6e; }}
+    .anomaly-title {{ font-weight: 700; margin-bottom: 2px; }}
+    .sec-hd {{ display: flex; align-items: center; justify-content: space-between; gap: 8px; flex-wrap: wrap; font-size: 13.5px; font-weight: 700; color: #1e293b; }}
+    .sec-tools {{ display: flex; gap: 6px; flex-wrap: wrap; }}
+    .task-list {{ display: flex; flex-direction: column; gap: 8px; }}
+    .task-row {{ display: flex; flex-direction: column; gap: 8px; padding: 11px 13px; border-radius: 11px; border: 1px solid #e2e8f0; background: #fff; transition: border-color 0.14s, background 0.14s; }}
+    .task-row.is-selected {{ border-color: #0f766e; background: #f0fdfa; }}
+    .task-row.is-warn {{ border-color: #f59e0b; background: #fffbeb; }}
+    .task-row.is-done {{ opacity: 0.72; background: #f8fafc; }}
+    .task-main {{ display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }}
+    .task-main input[type="checkbox"] {{ width: 17px; height: 17px; accent-color: #0f766e; cursor: pointer; flex-shrink: 0; }}
+    .task-acct {{ font-weight: 700; font-size: 14px; color: #0f172a; }}
+    .pill {{ display: inline-flex; align-items: center; padding: 2px 8px; border-radius: 999px; font-size: 11.5px; font-weight: 600; background: #e2e8f0; color: #334155; }}
+    .pill.pending {{ background: #dcfce7; color: #166534; }}
+    .pill.abnormal {{ background: #fee2e2; color: #991b1b; }}
+    .pill.scheduled {{ background: #fef3c7; color: #92400e; }}
+    .pill.published {{ background: #e2e8f0; color: #475569; }}
+    .pill.conflict {{ background: #ffedd5; color: #9a3412; }}
+    .task-url-row {{ display: flex; gap: 8px; align-items: center; flex-wrap: wrap; padding-left: 27px; }}
+    .task-url-input {{ flex: 1 1 280px; padding: 6px 9px; border-radius: 7px; border: 1px solid #cbd5e1; font-size: 12px; color: #334155; background: #fff; }}
+    .task-plat-select {{ padding: 6px 8px; border-radius: 7px; border: 1px solid #cbd5e1; font-size: 12px; background: #fff; color: #1f2329; }}
+    .btn {{ display: inline-flex; align-items: center; justify-content: center; gap: 5px; padding: 8px 14px; border-radius: 9px; border: 1px solid #cbd5e1; background: #fff; color: #1e293b; font-size: 13px; font-weight: 600; cursor: pointer; text-decoration: none; transition: all 0.14s; }}
+    .btn:hover {{ background: #f1f5f9; }}
+    .btn:disabled {{ opacity: 0.5; cursor: not-allowed; }}
+    .btn-sm {{ padding: 5px 10px; font-size: 12px; border-radius: 7px; }}
+    .btn-primary {{ background: #0f766e; color: #fff; border-color: transparent; }}
+    .btn-primary:hover {{ background: #115e59; }}
+    .btn-accent {{ background: #ff2442; color: #fff; border-color: transparent; }}
+    .btn-accent:hover {{ filter: brightness(1.06); background: #ff2442; }}
+    .footer-bar {{ display: flex; align-items: center; justify-content: space-between; gap: 12px; flex-wrap: wrap; padding-top: 12px; border-top: 1px solid #e2e8f0; }}
+    .add-custom-box {{ display: flex; gap: 8px; flex-wrap: wrap; padding: 11px 13px; border-radius: 10px; background: #f8fafc; border: 1px dashed #cbd5e1; align-items: center; }}
+    details summary {{ cursor: pointer; font-size: 12.5px; font-weight: 600; color: #475569; user-select: none; }}
+    .chk-inline {{ display: inline-flex; align-items: center; gap: 6px; font-size: 12.5px; color: #475569; cursor: pointer; user-select: none; }}
+  </style>
+</head>
+<body>
+  <div class="shell" id="ppf-batch-launchpad"
+       data-mode="batch"
+       data-project="{esc_project}"
+       data-work-slug="{html.escape(work_slug)}"
+       data-b-record-id="{html.escape(b_record_id)}"
+       data-local-missing="{'1' if local_missing else '0'}"
+       data-pack-version="{html.escape(pack_version)}"
+       data-pack-file="{html.escape(pack_file_name)}"
+       data-cover-count="{cover_count}"
+       data-explicit-sites='{html.escape(sites_json)}'
+       data-explicit-accounts='{html.escape(accounts_json)}'
+       data-force-confirm="{'1' if force_confirm else '0'}"
+       data-fallback-platforms='{html.escape(platforms_json)}'>
+    <div class="top-bar">
+      <span class="badge">{badge_text}</span>
+      <div class="top-actions" id="ppf-batch-top-actions">
+        <button class="btn btn-sm" id="ppf-batch-finder-btn" type="button">📂 打开本地目录</button>
+        <button class="btn btn-sm" id="ppf-batch-refresh-btn" type="button">🔄 刷新飞书状态</button>
+        <button class="btn btn-sm" id="ppf-batch-options-btn" type="button">⚙️ 飞书与平台设置</button>
+      </div>
+    </div>
+
+    <div>
+      <h1 id="ppf-batch-title">📦 {esc_project}</h1>
+      <div class="path-sub" id="ppf-batch-sub">📍 {esc_rel}</div>
+    </div>
+
+    <div class="meta-grid">
+      <div class="meta-item">🖥️ 目录定位：<strong>{esc_finder}</strong></div>
+      <div class="meta-item">📄 发布包与配图：<strong>{esc_pack}</strong>{'' if local_missing else f'（{cover_count} 张配图）'}</div>
+      <div class="meta-item" id="ppf-batch-work-meta">📋 飞书作品状态：<strong>⏳ 正在查询...</strong></div>
+    </div>
+
+    <div class="status-banner" id="ppf-batch-status">
+      <span id="ppf-batch-status-text">⏳ 正在同步本地发布包并查询飞书未发布任务...</span>
+      <span id="ppf-batch-status-actions"></span>
+    </div>
+
+    <div id="ppf-batch-anomalies" class="anomaly-list"></div>
+    <div id="ppf-batch-body"></div>
+  </div>
+
+  <script>
+    // 无扩展兜底：若 1.2s 内未被 Chrome 插件接管，自动展示纯浏览器手动多端打开面板
+    setTimeout(() => {{
+      const root = document.getElementById('ppf-batch-launchpad');
+      if (!root || root.getAttribute('data-ext-handled') === '1') return;
+
+      const statusBanner = document.getElementById('ppf-batch-status');
+      const statusText = document.getElementById('ppf-batch-status-text');
+      const anomaliesEl = document.getElementById('ppf-batch-anomalies');
+      const bodyEl = document.getElementById('ppf-batch-body');
+      const platforms = {platforms_json};
+      const explicitSites = {sites_json};
+      const defaultKeys = explicitSites.length
+        ? explicitSites.map((s) => s.toLowerCase())
+        : ['dy', 'wx', 'xhs', 'bili'];
+
+      statusBanner.className = 'status-banner warn';
+      statusText.textContent = '⚠️ 未检测到浏览器扩展接管：无法自动读取飞书未发布任务，请手动勾选下方平台打开。';
+      anomaliesEl.innerHTML =
+        '<div class="anomaly-card"><div class="anomaly-title">请确认已安装并启用「全平台半自动发布助手」Chrome/Edge 插件</div><div>启用插件后，点击飞书按钮将自动读取该作品未发布任务、一键打开全部平台并为每个标签页精准绑定对应 C 表记录。</div></div>';
+
+      const rowsHtml = platforms
+        .map((p, idx) => {{
+          const checked = defaultKeys.includes(p.shortKey.toLowerCase()) || defaultKeys.includes(p.key.toLowerCase()) || defaultKeys.includes(p.cn.toLowerCase());
+          return '<div class="task-row ' + (checked ? 'is-selected' : '') + '">'
+            + '<div class="task-main">'
+            + '<input type="checkbox" class="fb-plat-chk" data-idx="' + idx + '" ' + (checked ? 'checked' : '') + ' />'
+            + '<span class="task-acct">' + p.icon + ' ' + p.cn + '</span>'
+            + '<a class="btn btn-sm" style="margin-left:auto;" href="' + p.url + '" target="_blank" rel="noreferrer noopener" referrerpolicy="no-referrer">单独打开 →</a>'
+            + '</div></div>';
+        }})
+        .join('');
+
+      bodyEl.innerHTML =
+        '<div class="task-list">' + rowsHtml + '</div>'
+        + '<div class="footer-bar" style="margin-top:14px;">'
+        + '<span style="font-size:12px;color:#64748b;">如浏览器拦截多个弹窗，请允许本地址弹出窗口或逐个点击右侧按钮。</span>'
+        + '<button class="btn btn-primary" id="fb-open-selected" type="button">🚀 打开已选平台</button>'
+        + '</div>';
+
+      document.getElementById('fb-open-selected').addEventListener('click', () => {{
+        const checked = Array.from(document.querySelectorAll('.fb-plat-chk:checked'));
+        checked.forEach((chk) => {{
+          const p = platforms[Number(chk.getAttribute('data-idx'))];
+          if (p && p.url) window.open(p.url, '_blank', 'noopener,noreferrer');
+        }});
+      }});
+      document.getElementById('ppf-batch-finder-btn').addEventListener('click', () => {{
+        fetch('/api/open-finder?dir=' + encodeURIComponent(root.getAttribute('data-work-slug') || '')).catch(() => {{}});
+      }});
+      document.getElementById('ppf-batch-refresh-btn').addEventListener('click', () => location.reload());
+      document.getElementById('ppf-batch-options-btn').style.display = 'none';
+    }}, 1200);
+  </script>
+</body>
+</html>"""
+
+
 def build_cutcheck_launchpad_html(
     *,
     tok_info: dict,
@@ -1111,6 +1361,10 @@ def make_handler(state: BridgeState):
 
             if parsed.path == "/api/feishu-bootstrap":
                 self._send_json(load_local_feishu_bootstrap(state.raw_cfg))
+                return
+
+            if parsed.path == "/api/platforms":
+                self._send_json({"ok": True, "platforms": get_effective_batch_platforms(state.raw_cfg)})
                 return
 
             if parsed.path == "/api/prepare-review":
@@ -1330,6 +1584,149 @@ def make_handler(state: BridgeState):
                             remaining -= len(buf)
                 except (BrokenPipeError, ConnectionResetError):
                     pass
+                return
+
+            raw_mode = normalize_feishu_cell_text((qs.get("mode") or [""])[0]).lower()
+            raw_sites_multi = normalize_feishu_cell_text((qs.get("sites") or [""])[0])
+            raw_accounts_multi = normalize_feishu_cell_text((qs.get("accounts") or [""])[0])
+            is_batch_request = (
+                parsed.path == "/batch"
+                or (
+                    parsed.path == "/open"
+                    and (
+                        raw_mode in ("batch", "multi", "all_pending", "pending")
+                        or bool(raw_sites_multi)
+                        or bool(raw_accounts_multi)
+                    )
+                )
+            )
+
+            if is_batch_request:
+                raw_dir = (qs.get("dir") or qs.get("path") or [""])[0]
+                raw_pack = (qs.get("pack") or [""])[0]
+                raw_bid = normalize_feishu_cell_text((qs.get("bid") or [""])[0])
+                raw_project = normalize_feishu_cell_text((qs.get("project") or qs.get("title") or [""])[0])
+                open_finder = ((qs.get("finder") or ["1"])[0] or "1").strip() not in ("0", "false", "no")
+                force_confirm = (
+                    ((qs.get("confirm") or ["0"])[0] or "0").strip().lower() in ("1", "true", "yes")
+                    or ((qs.get("auto_open") or ["1"])[0] or "1").strip().lower() in ("0", "false", "no")
+                )
+                explicit_sites = [
+                    s.strip()
+                    for s in re.split(r"[,，\s]+", raw_sites_multi)
+                    if s.strip()
+                ]
+                explicit_accounts = [
+                    a.strip()
+                    for a in re.split(r"[,，\n]+", raw_accounts_multi)
+                    if a.strip()
+                ]
+                clean_slug = extract_clean_slug(raw_dir)
+                fallback_platforms = get_effective_batch_platforms(state.raw_cfg)
+
+                local_missing = False
+                project_dir: Path | None = None
+                pack_dir: Path | None = None
+                try:
+                    if raw_dir.strip():
+                        target_base = state.resolve_work_directory(raw_dir)
+                        project_dir, pack_dir = state.locate_pack_dir(target_base, raw_pack)
+                    else:
+                        local_missing = True
+                except PermissionError as exc:
+                    self._send_html(
+                        f"<div style='font-family:sans-serif;padding:32px;'><h2>⚠️ 非法路径被拦截</h2><p>{html.escape(str(exc))}</p></div>",
+                        status=403,
+                    )
+                    return
+                except (ValueError, FileNotFoundError):
+                    local_missing = True
+
+                if local_missing or not pack_dir or not project_dir:
+                    state.set_active_context(
+                        project_dir=None,
+                        pack_dir=None,
+                        work_slug=clean_slug,
+                        target_account="",
+                        c_record_id="",
+                        c_serial_no="",
+                        b_record_id=raw_bid,
+                        local_missing=True,
+                    )
+                    page_html = build_batch_launchpad_html(
+                        folder_label=clean_slug or raw_project or "飞书多端批量发布",
+                        resolved_rel_path=(
+                            "未传本地目录或本机暂未同步 · 将使用飞书云端兜底关联模式"
+                            if raw_dir.strip()
+                            else "飞书直连批量调度模式（无本地目录参数）"
+                        ),
+                        pack_file_name="",
+                        cover_count=0,
+                        finder_msg="本机暂无该目录，跳过 Finder 唤起",
+                        project_title=raw_project or clean_slug or "多端批量发布",
+                        work_slug=clean_slug,
+                        b_record_id=raw_bid,
+                        local_missing=True,
+                        pack_version=state.pack_version,
+                        explicit_sites=explicit_sites,
+                        explicit_accounts=explicit_accounts,
+                        force_confirm=force_confirm,
+                        fallback_platforms=fallback_platforms,
+                    )
+                    self._send_html(page_html)
+                    return
+
+                resolved_slug = extract_clean_slug(project_dir.name) or clean_slug
+                state.set_active_context(
+                    project_dir=project_dir,
+                    pack_dir=pack_dir,
+                    work_slug=resolved_slug,
+                    target_account="",
+                    c_record_id="",
+                    c_serial_no="",
+                    b_record_id=raw_bid,
+                    local_missing=False,
+                )
+                pack_file = find_latest_pack_file(pack_dir, project_dir)
+                covers = list_media_image_rel_paths(pack_dir)
+
+                finder_msg = "已跳过文件管理器唤起"
+                now = time.time()
+                if open_finder:
+                    if state.last_finder_target == str(pack_dir) and (now - state.last_finder_ts) < 12.0:
+                        finder_msg = f"目录已处于打开状态（{pack_dir.name}）"
+                    else:
+                        finder_msg = reveal_in_file_manager(pack_dir, project_dir)
+                        state.last_finder_target = str(pack_dir)
+                        state.last_finder_ts = now
+
+                folder_label = (
+                    f"{project_dir.name} / {pack_dir.name}"
+                    if project_dir != pack_dir
+                    else pack_dir.name
+                )
+                try:
+                    rel_display = str(pack_dir.relative_to(state.workspace_root))
+                except ValueError:
+                    rel_display = str(pack_dir)
+
+                page_html = build_batch_launchpad_html(
+                    folder_label=folder_label,
+                    resolved_rel_path=rel_display,
+                    pack_file_name=pack_file.name if pack_file else "",
+                    cover_count=len(covers),
+                    finder_msg=finder_msg,
+                    project_title=raw_project or resolved_slug or project_dir.name,
+                    work_slug=resolved_slug,
+                    b_record_id=raw_bid,
+                    local_missing=False,
+                    pack_version=state.pack_version,
+                    explicit_sites=explicit_sites,
+                    explicit_accounts=explicit_accounts,
+                    force_confirm=force_confirm,
+                    fallback_platforms=fallback_platforms,
+                )
+                self._send_html(page_html)
                 return
 
             if parsed.path == "/open":

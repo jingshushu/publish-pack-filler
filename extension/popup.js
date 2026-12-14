@@ -44,7 +44,7 @@ async function initPopup() {
   const coversEl = document.getElementById('pack-covers');
 
   const verEl = document.getElementById('popup-ver');
-  const mfVer = chrome.runtime.getManifest?.()?.version || '2.5.5';
+  const mfVer = chrome.runtime.getManifest?.()?.version || '2.6.0';
   if (verEl) verEl.textContent = `v${mfVer}`;
 
   let cachedStore = {};

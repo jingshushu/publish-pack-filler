@@ -21,6 +21,9 @@ const DEFAULT_FEISHU_CONFIG = {
   schemaMode: 'multi_table', // 'multi_table' | 'single_table'
   statusSyncMode: 'auto', // 'auto' (优先写状态，遇 1254062 自动降级仅写时间文案) | 'time_only' (仅写时间与文案，状态交由飞书自动化流转)
   minGapHours: 6,
+  batchConfirmAlways: false, // 批量多端打开前是否总是停留在中转页确认（false=无异常极速自动打开，遇异常自动停留选择）
+  batchMaxAutoTabs: 6, // 单次全自动打开的最大标签页数量阈值，超出时停留在中转页确认防卡顿
+  customPlatforms: {}, // 可扩展自定义平台发布页映射：{ "平台名或账号关键词": "https://..." }
   tables: {
     accounts: '',
     works: '',
@@ -35,6 +38,7 @@ const DEFAULT_FEISHU_CONFIG = {
       status: '账号状态',
       goldenWindows: '黄金发布时段',
       defaultCollection: '默认合集兜底',
+      publishUrl: '发布页链接',
     },
     works: {
       title: '选题方向',
@@ -143,9 +147,17 @@ function invalidateFeishuMemCache({ keepAccounts = true } = {}) {
 }
 
 function deepMergeConfig(saved = {}) {
+  const customPlatformsRaw = saved?.customPlatforms;
+  const customPlatforms =
+    customPlatformsRaw && typeof customPlatformsRaw === 'object' && !Array.isArray(customPlatformsRaw)
+      ? { ...customPlatformsRaw }
+      : {};
   const out = {
     ...DEFAULT_FEISHU_CONFIG,
     ...(saved || {}),
+    batchConfirmAlways: Boolean(saved?.batchConfirmAlways),
+    batchMaxAutoTabs: Math.max(1, Math.min(20, Number(saved?.batchMaxAutoTabs || DEFAULT_FEISHU_CONFIG.batchMaxAutoTabs))),
+    customPlatforms,
     tables: { ...DEFAULT_FEISHU_CONFIG.tables, ...(saved?.tables || {}) },
     fieldMap: {
       accounts: { ...DEFAULT_FEISHU_CONFIG.fieldMap.accounts, ...(saved?.fieldMap?.accounts || {}) },
@@ -214,6 +226,9 @@ function exportFeishuConfigCode(cfg, { includeSecret = true } = {}) {
     schemaMode: clean.schemaMode,
     statusSyncMode: clean.statusSyncMode,
     minGapHours: clean.minGapHours,
+    batchConfirmAlways: clean.batchConfirmAlways,
+    batchMaxAutoTabs: clean.batchMaxAutoTabs,
+    customPlatforms: clean.customPlatforms,
     tables: clean.tables,
     fieldMap: clean.fieldMap,
     statusValues: clean.statusValues,
@@ -470,6 +485,13 @@ async function discoverAndSaveSchema(rawInputCfg) {
     cfg.fieldMap.accounts.status = matchCol(fAcc, cfg.fieldMap.accounts.status, ['账号状态', '状态']);
     cfg.fieldMap.accounts.goldenWindows = matchCol(fAcc, cfg.fieldMap.accounts.goldenWindows, ['黄金发布时段', /黄金.*时段/]);
     cfg.fieldMap.accounts.defaultCollection = matchCol(fAcc, cfg.fieldMap.accounts.defaultCollection, ['默认合集兜底', /合集/]);
+    cfg.fieldMap.accounts.publishUrl = matchCol(fAcc, cfg.fieldMap.accounts.publishUrl, [
+      '发布页链接',
+      '创作者后台链接',
+      '发布后台链接',
+      '发布地址',
+      /发布页|发布后台|创作者后台/,
+    ]);
   }
 
   if (cfg.tables.works) {
@@ -650,15 +672,290 @@ function extractCleanWorkSlug(raw = '') {
   return last;
 }
 
+const BUILTIN_PLATFORM_REGISTRY = [
+  {
+    key: 'douyin',
+    shortKey: 'dy',
+    cn: '抖音',
+    icon: '🎵',
+    publishUrl: 'https://creator.douyin.com/creator-micro/content/upload',
+    keywords: ['抖音', 'douyin', 'dy'],
+  },
+  {
+    key: 'weixin',
+    shortKey: 'wx',
+    cn: '视频号',
+    icon: '💚',
+    publishUrl: 'https://channels.weixin.qq.com/platform/post/create',
+    keywords: ['微信视频号', '视频号', '微信视频', 'sph', 'channels', 'weixin_channels', 'wx'],
+  },
+  {
+    key: 'xiaohongshu',
+    shortKey: 'xhs',
+    cn: '小红书',
+    icon: '📕',
+    publishUrl: 'https://creator.xiaohongshu.com/publish/publish?source=official&from=menu&target=video',
+    imagePublishUrl: 'https://creator.xiaohongshu.com/publish/publish?source=official&from=menu&target=image',
+    keywords: ['小红书', '红书', 'xiaohongshu', 'xhs'],
+  },
+  {
+    key: 'bilibili',
+    shortKey: 'bili',
+    cn: 'B站',
+    icon: '📺',
+    publishUrl: 'https://member.bilibili.com/platform/upload/video/frame',
+    keywords: ['bilibili', '哔哩哔哩', '哔哩', 'b站', 'bili'],
+  },
+  {
+    key: 'kuaishou',
+    shortKey: 'ks',
+    cn: '快手',
+    icon: '⚡',
+    publishUrl: 'https://cp.kuaishou.com/article/publish/video',
+    keywords: ['快手', 'kuaishou', 'ks'],
+  },
+  {
+    key: 'weixin_mp',
+    shortKey: 'mp',
+    cn: '公众号',
+    icon: '📰',
+    publishUrl: 'https://mp.weixin.qq.com/',
+    keywords: ['微信公众号', '公众号', '小绿书', '服务号', '订阅号', 'weixin_mp', 'mp'],
+  },
+  {
+    key: 'zhihu',
+    shortKey: 'zhihu',
+    cn: '知乎',
+    icon: '📘',
+    publishUrl: 'https://zhuanlan.zhihu.com/write',
+    keywords: ['知乎专栏', '知乎', 'zhihu'],
+  },
+  {
+    key: 'weibo',
+    shortKey: 'weibo',
+    cn: '微博',
+    icon: '🔴',
+    publishUrl: 'https://weibo.com/',
+    keywords: ['微博', 'weibo'],
+  },
+  {
+    key: 'youtube',
+    shortKey: 'yt',
+    cn: 'YouTube',
+    icon: '▶️',
+    publishUrl: 'https://studio.youtube.com/',
+    keywords: ['youtube', '油管', 'yt'],
+  },
+  {
+    key: 'toutiao',
+    shortKey: 'tt',
+    cn: '今日头条',
+    icon: '🗞️',
+    publishUrl: 'https://mp.toutiao.com/profile_v4/xigua/upload-video',
+    keywords: ['今日头条', '头条号', '西瓜视频', 'toutiao', 'tt'],
+  },
+  {
+    key: 'baijiahao',
+    shortKey: 'bjh',
+    cn: '百家号',
+    icon: '🐾',
+    publishUrl: 'https://baijiahao.baidu.com/builder/rc/edit?type=videoV2',
+    keywords: ['百家号', 'baijiahao', 'bjh'],
+  },
+  {
+    key: 'dewu',
+    shortKey: 'dewu',
+    cn: '得物',
+    icon: '👟',
+    publishUrl: 'https://creator.dewu.com/',
+    keywords: ['得物', 'dewu'],
+  },
+];
+
+function isValidHttpUrl(urlStr = '') {
+  const s = String(urlStr || '').trim();
+  return /^https?:\/\/[^\s]+$/i.test(s);
+}
+
 function normalizePlatformCn(plat = '') {
-  const p = String(plat || '').toLowerCase();
-  if (p.includes('xiaohongshu') || p === 'xhs' || p.includes('小红书')) return '小红书';
+  const raw = String(plat || '').trim();
+  const p = raw.toLowerCase();
+  if (!p) return '';
+  if (p.includes('xiaohongshu') || p === 'xhs' || p.includes('小红书') || p.includes('红书')) return '小红书';
   if (p.includes('douyin') || p === 'dy' || p.includes('抖音')) return '抖音';
-  if (p.includes('weixin_mp') || p === 'mp' || p.includes('公众号')) return '公众号';
-  if (p.includes('weixin') || p === 'wx' || p === 'sph' || p.includes('视频号')) return '视频号';
+  if (p.includes('weixin_mp') || p === 'mp' || p.includes('公众号') || p.includes('小绿书')) return '公众号';
+  if (p.includes('weixin') || p === 'wx' || p === 'sph' || p.includes('视频号') || p.includes('微信视频')) return '视频号';
   if (p.includes('bilibili') || p === 'bili' || p.includes('b站') || p.includes('哔哩')) return 'B站';
   if (p.includes('kuaishou') || p === 'ks' || p.includes('快手')) return '快手';
-  return plat;
+  if (p.includes('zhihu') || p.includes('知乎')) return '知乎';
+  if (p.includes('weibo') || p.includes('微博')) return '微博';
+  if (p.includes('youtube') || p === 'yt' || p.includes('油管')) return 'YouTube';
+  if (p.includes('toutiao') || p === 'tt' || p.includes('头条') || p.includes('西瓜')) return '今日头条';
+  if (p.includes('baijiahao') || p === 'bjh' || p.includes('百家号')) return '百家号';
+  if (p.includes('dewu') || p.includes('得物')) return '得物';
+  return raw;
+}
+
+function findBuiltinPlatformDef(probeRaw = '') {
+  const raw = String(probeRaw || '').trim();
+  if (!raw) return null;
+  const low = raw.toLowerCase();
+  // 精准匹配 key / shortKey / cn
+  for (const def of BUILTIN_PLATFORM_REGISTRY) {
+    if (low === def.key || low === def.shortKey || low === def.cn.toLowerCase()) {
+      return def;
+    }
+  }
+  // 严格区分「微信私域 / 纯微信」与「视频号 / 公众号」
+  const prefix = raw.split(/[·・\-_:\s]/)[0].trim().toLowerCase();
+  if (prefix === '微信' || low === '微信' || low.includes('微信私域')) {
+    return {
+      key: 'wechat_private',
+      shortKey: 'wechat_private',
+      cn: '微信私域',
+      icon: '💬',
+      publishUrl: '',
+      noWebPublish: true,
+      keywords: ['微信私域'],
+    };
+  }
+  // 长词优先匹配（避免短词如 tt / dy / wx 误伤其他英文词）
+  for (const def of BUILTIN_PLATFORM_REGISTRY) {
+    for (const kw of def.keywords) {
+      const kwLow = kw.toLowerCase();
+      if (kwLow.length <= 2) {
+        if (prefix === kwLow || low === kwLow) return def;
+      } else if (low.includes(kwLow)) {
+        return def;
+      }
+    }
+  }
+  return null;
+}
+
+function matchCustomPlatformMapping(customPlatforms = {}, probes = []) {
+  if (!customPlatforms || typeof customPlatforms !== 'object') return null;
+  const entries = Object.entries(customPlatforms)
+    .map(([k, v]) => {
+      const key = String(k || '').trim();
+      const url = typeof v === 'string' ? v.trim() : String(v?.url || '').trim();
+      const label = typeof v === 'object' && v?.name ? String(v.name).trim() : key;
+      return { key, keyLow: key.toLowerCase(), url, label };
+    })
+    .filter((e) => e.key && isValidHttpUrl(e.url));
+  if (!entries.length) return null;
+
+  const cleanProbes = probes.map((p) => String(p || '').trim()).filter(Boolean);
+  // 第一轮：精确匹配（支持按具体账号名如「小红书·万物有数」或平台名如「小红书」「TikTok」覆盖）
+  for (const p of cleanProbes) {
+    const pLow = p.toLowerCase();
+    const hit = entries.find((e) => e.keyLow === pLow);
+    if (hit) return hit;
+  }
+  // 第二轮：关键词包含匹配（仅对长度 >= 2 的自定义键）
+  for (const p of cleanProbes) {
+    const pLow = p.toLowerCase();
+    const hit = entries.find((e) => e.keyLow.length >= 2 && (pLow.includes(e.keyLow) || e.keyLow.includes(pLow)));
+    if (hit) return hit;
+  }
+  return null;
+}
+
+function resolvePlatformTarget({
+  platformRaw = '',
+  accountName = '',
+  z3PublishUrl = '',
+  customPlatforms = {},
+  contentType = 'video',
+} = {}) {
+  const platText = String(platformRaw || '').trim();
+  const acctText = String(accountName || '').trim();
+  const acctPrefix = acctText.includes('·') ? acctText.split('·')[0].trim() : '';
+
+  const builtin = findBuiltinPlatformDef(platText) || findBuiltinPlatformDef(acctPrefix) || findBuiltinPlatformDef(acctText);
+  const customHit = matchCustomPlatformMapping(customPlatforms, [
+    acctText,
+    platText,
+    acctPrefix,
+    builtin?.cn || '',
+    builtin?.key || '',
+    builtin?.shortKey || '',
+  ]);
+
+  const z3UrlClean = String(z3PublishUrl || '').trim();
+  const inferredCn = builtin?.cn || platText || acctPrefix || '未知平台';
+  const inferredKey = builtin?.key || (platText || acctPrefix || 'unknown').toLowerCase().replace(/\s+/g, '_');
+  const inferredIcon = builtin?.icon || '🌐';
+
+  // 优先级 1：Z3 账号表直接配置的「发布页链接」
+  if (isValidHttpUrl(z3UrlClean)) {
+    return {
+      resolved: true,
+      noWebPublish: false,
+      source: 'z3_field',
+      platformKey: inferredKey,
+      shortKey: builtin?.shortKey || inferredKey,
+      platformCn: inferredCn,
+      icon: inferredIcon,
+      publishUrl: z3UrlClean,
+    };
+  }
+
+  // 优先级 2：用户在插件设置页或中转页保存的 customPlatforms 映射
+  if (customHit) {
+    return {
+      resolved: true,
+      noWebPublish: false,
+      source: 'custom_config',
+      platformKey: builtin?.key || `custom_${customHit.keyLow.replace(/[^\w\u4e00-\u9fa5]+/g, '_')}`,
+      shortKey: builtin?.shortKey || customHit.keyLow,
+      platformCn: builtin?.cn || customHit.label,
+      icon: builtin?.icon || '🧩',
+      publishUrl: customHit.url,
+    };
+  }
+
+  // 优先级 3：内置全平台注册表
+  if (builtin) {
+    if (builtin.noWebPublish || !builtin.publishUrl) {
+      return {
+        resolved: false,
+        noWebPublish: true,
+        source: 'builtin_no_web',
+        platformKey: builtin.key,
+        shortKey: builtin.shortKey,
+        platformCn: builtin.cn,
+        icon: builtin.icon,
+        publishUrl: '',
+        reason: `${builtin.cn}无 PC 网页发布后台`,
+      };
+    }
+    const url =
+      contentType === 'image_post' && builtin.imagePublishUrl ? builtin.imagePublishUrl : builtin.publishUrl;
+    return {
+      resolved: true,
+      noWebPublish: false,
+      source: 'builtin',
+      platformKey: builtin.key,
+      shortKey: builtin.shortKey,
+      platformCn: builtin.cn,
+      icon: builtin.icon,
+      publishUrl: url,
+    };
+  }
+
+  // 未识别的新平台：交由中转页让用户选择模板或填入 URL 并一键记住
+  return {
+    resolved: false,
+    noWebPublish: false,
+    source: 'unresolved',
+    platformKey: inferredKey,
+    shortKey: inferredKey,
+    platformCn: inferredCn,
+    icon: '❓',
+    publishUrl: '',
+    reason: `未识别平台「${platText || acctText || '空'}」，请在中转页选择平台或填写发布页链接`,
+  };
 }
 
 function platformMatches(rowPlatText, targetPlatCn) {
@@ -2268,7 +2565,552 @@ async function approveWorkReviewInFeishu(payload = {}) {
   });
 }
 
+// ==================== 核心业务 3：多端批量发布调度计划查询（B 表一键打开全部未发布平台） ====================
+function classifyPublishTaskStatus(cStatus = '', publishedMs = null, nowMs = Date.now()) {
+  const st = String(cStatus || '').trim();
+  if (/取消|废弃|暂不发布|C23/.test(st)) return 'cancelled';
+  if (/未通过|隐藏|限流|C22|C24/.test(st)) return 'abnormal';
+  if ((publishedMs && publishedMs > nowMs) || /定时|C10等待定时/.test(st)) return 'scheduled';
+  if (/C21|已发布|已完成/.test(st) || Boolean(publishedMs && publishedMs <= nowMs)) return 'published';
+  return 'pending';
+}
+
+function listAvailablePlatformsForUI(customPlatforms = {}) {
+  const list = BUILTIN_PLATFORM_REGISTRY.map((def) => {
+    const custom = matchCustomPlatformMapping(customPlatforms, [def.cn, def.key, def.shortKey]);
+    return {
+      key: def.key,
+      shortKey: def.shortKey,
+      cn: def.cn,
+      icon: def.icon,
+      publishUrl: custom ? custom.url : def.publishUrl,
+      imagePublishUrl: def.imagePublishUrl || '',
+      isCustomOverride: Boolean(custom),
+    };
+  });
+  const knownLower = new Set(
+    BUILTIN_PLATFORM_REGISTRY.flatMap((d) => [d.key, d.shortKey, d.cn.toLowerCase(), ...d.keywords.map((k) => k.toLowerCase())])
+  );
+  for (const [k, v] of Object.entries(customPlatforms || {})) {
+    const key = String(k || '').trim();
+    const url = typeof v === 'string' ? v.trim() : String(v?.url || '').trim();
+    if (!key || !isValidHttpUrl(url)) continue;
+    if (knownLower.has(key.toLowerCase())) continue;
+    list.push({
+      key: `custom_${key.toLowerCase().replace(/[^\w\u4e00-\u9fa5]+/g, '_')}`,
+      shortKey: key.toLowerCase(),
+      cn: key,
+      icon: '🧩',
+      publishUrl: url,
+      imagePublishUrl: '',
+      isCustomOnly: true,
+    });
+  }
+  return list;
+}
+
+function buildExplicitFallbackTasks(explicitSites = [], explicitAccounts = [], customPlatforms = {}, contentType = 'video') {
+  const out = [];
+  const seen = new Set();
+  const addRaw = (rawText, isAccount) => {
+    const clean = String(rawText || '').trim();
+    if (!clean) return;
+    if (clean.toLowerCase() === 'all' || clean === '四平台' || clean === '全平台') {
+      for (const shortK of ['dy', 'wx', 'xhs', 'bili']) addRaw(shortK, false);
+      return;
+    }
+    const resolved = resolvePlatformTarget({
+      platformRaw: isAccount ? '' : clean,
+      accountName: isAccount ? clean : '',
+      customPlatforms,
+      contentType,
+    });
+    const dedupKey = `${resolved.platformKey}|${isAccount ? clean : resolved.platformCn}`;
+    if (seen.has(dedupKey)) return;
+    seen.add(dedupKey);
+    out.push({
+      taskId: `explicit_${out.length + 1}`,
+      cRecordId: '',
+      cSerialNo: '',
+      accountRecordId: '',
+      accountName: isAccount ? clean : resolved.platformCn,
+      platformRaw: isAccount ? '' : clean,
+      platformKey: resolved.platformKey,
+      shortKey: resolved.shortKey,
+      platformCn: resolved.platformCn,
+      icon: resolved.icon,
+      publishUrl: resolved.publishUrl,
+      urlSource: resolved.source,
+      resolved: resolved.resolved,
+      noWebPublish: Boolean(resolved.noWebPublish),
+      unresolvedReason: resolved.reason || '',
+      cStatus: '链接指定',
+      category: 'pending',
+      publishedAt: '',
+      notes: '',
+      defaultSelected: resolved.resolved && !resolved.noWebPublish,
+      hasPlatformConflict: false,
+    });
+  };
+  for (const a of explicitAccounts) addRaw(a, true);
+  for (const s of explicitSites) addRaw(s, false);
+  return out;
+}
+
+async function queryFeishuBatchPublishPlan(params = {}) {
+  const cfg = await loadFeishuConfig();
+  const explicitSites = Array.isArray(params.explicitSites)
+    ? params.explicitSites.map((s) => String(s || '').trim()).filter(Boolean)
+    : String(params.sites || '')
+        .split(/[,，\s]+/)
+        .map((s) => s.trim())
+        .filter(Boolean);
+  const explicitAccounts = Array.isArray(params.explicitAccounts)
+    ? params.explicitAccounts.map((s) => String(s || '').trim()).filter(Boolean)
+    : String(params.accounts || '')
+        .split(/[,，\n]+/)
+        .map((s) => s.trim())
+        .filter(Boolean);
+  const contentTypeHint = String(params.contentType || 'video').trim() || 'video';
+  const availablePlatforms = listAvailablePlatformsForUI(cfg.customPlatforms || {});
+
+  if (!cfg.enabled) {
+    const fallbackTasks = buildExplicitFallbackTasks(
+      explicitSites,
+      explicitAccounts,
+      cfg.customPlatforms || {},
+      contentTypeHint
+    );
+    const hasExplicit = fallbackTasks.length > 0;
+    const anomalies = [
+      {
+        code: 'FEISHU_UNCONFIGURED',
+        level: hasExplicit ? 'warn' : 'error',
+        blocking: !hasExplicit || fallbackTasks.some((t) => !t.resolved),
+        title: '尚未配置飞书多维表直连',
+        detail: hasExplicit
+          ? '已按链接参数列出目标平台；如需自动识别未发布任务与防撞同步，请先在插件设置页配置飞书连接。'
+          : '无法从飞书查询该作品的待发布任务，请先在插件设置页连接飞书多维表，或在下方手动勾选要打开的平台。',
+      },
+    ];
+    return {
+      ok: true,
+      configured: false,
+      batchConfirmAlways: Boolean(cfg.batchConfirmAlways),
+      batchMaxAutoTabs: cfg.batchMaxAutoTabs || 6,
+      work: null,
+      tasks: fallbackTasks,
+      suggestedBrandAccounts: [],
+      availablePlatforms,
+      customPlatforms: cfg.customPlatforms || {},
+      counts: {
+        total: fallbackTasks.length,
+        pending: fallbackTasks.length,
+        abnormal: 0,
+        scheduled: 0,
+        published: 0,
+        cancelled: 0,
+        defaultSelected: fallbackTasks.filter((t) => t.defaultSelected).length,
+      },
+      anomalies,
+      recommendedAction: 'manual_select',
+    };
+  }
+
+  const explicitBId = String(params.bRecordId || '').trim();
+  const cleanSlug = extractCleanWorkSlug(params.workSlug || params.dir || '');
+  const projectHint = String(params.project || '').trim();
+
+  const { z3Rows, bRows, cRows } = await fetchBaseTablesSnapshot(cfg, {
+    forceRefresh: Boolean(params.forceRefresh),
+  });
+  const fmAcc = cfg.fieldMap.accounts;
+  const fmWork = cfg.fieldMap.works;
+  const fmPub = cfg.fieldMap.publishes;
+
+  const z3ById = new Map();
+  for (const ar of z3Rows) {
+    z3ById.set(ar.record_id, ar);
+  }
+
+  // 1. 定位目标作品 (B 表)
+  let targetBRow = null;
+  if (explicitBId) {
+    targetBRow = bRows.find((r) => r.record_id === explicitBId) || null;
+  }
+  if (!targetBRow && cleanSlug) {
+    targetBRow = bRows.find((r) => extractCleanWorkSlug(cellText(r.fields[fmWork.slug])) === cleanSlug) || null;
+  }
+  if (!targetBRow && projectHint) {
+    const pNorm = normalizeTitleKey(projectHint.replace(/^\d{8}_/, ''));
+    if (pNorm.length >= 2) {
+      targetBRow =
+        bRows.find((r) => {
+          const tNorm = normalizeTitleKey(cellText(r.fields[fmWork.title]));
+          return tNorm && (tNorm === pNorm || tNorm.includes(pNorm) || pNorm.includes(tNorm));
+        }) || null;
+    }
+  }
+
+  const anomalies = [];
+  const nowMs = Date.now();
+
+  if (!targetBRow && cfg.schemaMode === 'multi_table' && bRows.length > 0) {
+    const fallbackTasks = buildExplicitFallbackTasks(
+      explicitSites,
+      explicitAccounts,
+      cfg.customPlatforms || {},
+      contentTypeHint
+    );
+    anomalies.push({
+      code: 'WORK_NOT_FOUND',
+      level: 'error',
+      blocking: true,
+      title: '未在飞书「B 内容运营表」中定位到该作品',
+      detail: `未能按 bid(${explicitBId || '空'}) / 目录(${cleanSlug || '空'}) / 选题(${projectHint || '空'}) 匹配到作品记录，请在下方手动选择要打开的平台。`,
+    });
+    return {
+      ok: true,
+      configured: true,
+      batchConfirmAlways: Boolean(cfg.batchConfirmAlways),
+      batchMaxAutoTabs: cfg.batchMaxAutoTabs || 6,
+      work: null,
+      tasks: fallbackTasks,
+      suggestedBrandAccounts: [],
+      availablePlatforms,
+      customPlatforms: cfg.customPlatforms || {},
+      counts: {
+        total: fallbackTasks.length,
+        pending: fallbackTasks.length,
+        abnormal: 0,
+        scheduled: 0,
+        published: 0,
+        cancelled: 0,
+        defaultSelected: fallbackTasks.filter((t) => t.defaultSelected).length,
+      },
+      anomalies,
+      recommendedAction: 'manual_select',
+    };
+  }
+
+  const bf = targetBRow?.fields || {};
+  const bRecordId = targetBRow?.record_id || explicitBId;
+  const workTitle = cellText(bf[fmWork.title]) || projectHint || cleanSlug || bRecordId || '未命名作品';
+  const workSlug = extractCleanWorkSlug(cellText(bf[fmWork.slug])) || cleanSlug;
+  const workStatus = cellText(bf[fmWork.status]);
+  const workBrand = cellText(bf[fmWork.brand]);
+  const snapshotRaw = fmWork.packSnapshot ? cellText(bf[fmWork.packSnapshot]) : '';
+  const fallbackTitle = fmWork.fallbackTitle ? cellText(bf[fmWork.fallbackTitle]) : '';
+  const fallbackBody = fmWork.fallbackBody ? cellText(bf[fmWork.fallbackBody]) : '';
+  const contentTypeRaw = cellText(bf['体裁/内容类型'] || bf['内容类型'] || '');
+  const effectiveContentType =
+    contentTypeHint === 'image_post' || (/图文/.test(contentTypeRaw) && !/视频/.test(contentTypeRaw))
+      ? 'image_post'
+      : 'video';
+
+  const workInfo = {
+    bRecordId,
+    title: workTitle,
+    slug: workSlug,
+    status: workStatus,
+    brand: workBrand,
+    contentType: effectiveContentType,
+    hasCloudPack: Boolean((snapshotRaw && snapshotRaw.startsWith('{')) || fallbackTitle || fallbackBody),
+    hasSnapshotJson: Boolean(snapshotRaw && snapshotRaw.startsWith('{')),
+  };
+
+  if (/B22|废弃/.test(workStatus)) {
+    anomalies.push({
+      code: 'WORK_DISCARDED',
+      level: 'error',
+      blocking: true,
+      title: `该作品状态为「${workStatus}」`,
+      detail: '已废弃作品默认不会自动打开任何发布后台；如确需补发，请在下方手动勾选后点击打开。',
+    });
+  } else if (workStatus && !/B12|B21|等待发布|已完成/.test(workStatus)) {
+    anomalies.push({
+      code: 'WORK_NOT_APPROVED',
+      level: 'warn',
+      blocking: true,
+      title: `该作品当前处于「${workStatus}」，尚未审片放行`,
+      detail: '按运营规则需审片通过进入 B12 后再发布；如确认要提前打开发布页，请在下方手动勾选并点击打开。',
+    });
+  }
+
+  // 2. 收集该作品关联的全部 C 表记录（遵循 1账号+1内容=唯一1条有效记录 去重）
+  const dedupByAcc = new Map();
+  for (const cr of cRows) {
+    const cf = cr.fields || {};
+    const bIds = cellLinkIds(cf[fmPub.workLink]);
+    if (bRecordId) {
+      if (!bIds.includes(bRecordId)) continue;
+    } else if (cfg.schemaMode === 'multi_table') {
+      continue;
+    }
+    const notes = fmPub.notes ? cellText(cf[fmPub.notes]) : '';
+    if (/防重自动拦截/.test(notes)) continue;
+
+    const accIds = cellLinkIds(cf[fmPub.accountLink]);
+    const accRow = accIds[0] ? z3ById.get(accIds[0]) : null;
+    const accName =
+      (accRow && (cellText(accRow.fields[fmAcc.name]) || cellText(accRow.fields[fmAcc.nickname]))) ||
+      cellText(cf[fmPub.accountText]) ||
+      cellText(cf[fmPub.platformText]) ||
+      '未指定账号';
+    const accKey = accIds[0] || accName;
+    const prev = dedupByAcc.get(accKey);
+    if (!prev || shouldPreferPublishRecord(prev.cr, cr, fmPub, '')) {
+      dedupByAcc.set(accKey, { cr, accRow, accId: accIds[0] || '', accName });
+    }
+  }
+
+  const tasks = [];
+  for (const { cr, accRow, accId, accName } of dedupByAcc.values()) {
+    const cf = cr.fields || {};
+    const cStatus = cellText(cf[fmPub.status]) || 'C00未发布';
+    const cSerialNo = fmPub.serialNo ? cellText(cf[fmPub.serialNo]) : '';
+    const pubMs = parseDateTimeMs(cf[fmPub.publishedAt]);
+    const notes = fmPub.notes ? cellText(cf[fmPub.notes]) : '';
+    const category = classifyPublishTaskStatus(cStatus, pubMs, nowMs);
+
+    const platformRaw =
+      (accRow && cellText(accRow.fields[fmAcc.platform])) ||
+      (fmPub.platformText ? cellText(cf[fmPub.platformText]) : '') ||
+      '';
+    const z3PublishUrl = accRow && fmAcc.publishUrl ? cellText(accRow.fields[fmAcc.publishUrl]) : '';
+    const resolved = resolvePlatformTarget({
+      platformRaw,
+      accountName: accName,
+      z3PublishUrl,
+      customPlatforms: cfg.customPlatforms || {},
+      contentType: effectiveContentType,
+    });
+
+    tasks.push({
+      taskId: cr.record_id,
+      cRecordId: cr.record_id,
+      cSerialNo,
+      bRecordId,
+      accountRecordId: accId,
+      accountName: accName,
+      platformRaw,
+      platformKey: resolved.platformKey,
+      shortKey: resolved.shortKey,
+      platformCn: resolved.platformCn,
+      icon: resolved.icon,
+      publishUrl: resolved.publishUrl,
+      urlSource: resolved.source,
+      resolved: resolved.resolved,
+      noWebPublish: Boolean(resolved.noWebPublish),
+      unresolvedReason: resolved.reason || '',
+      cStatus,
+      category,
+      publishedAt: pubMs ? formatMsLocalHM(pubMs) : '',
+      notes,
+      defaultSelected: false,
+      hasPlatformConflict: false,
+    });
+  }
+
+  // 若 URL 显式传入了 sites / accounts 且当前 C 表没有对应任务，也支持在无 C 任务时作为补充
+  if (tasks.length === 0 && (explicitSites.length > 0 || explicitAccounts.length > 0)) {
+    tasks.push(
+      ...buildExplicitFallbackTasks(explicitSites, explicitAccounts, cfg.customPlatforms || {}, effectiveContentType)
+    );
+  }
+
+  // 排序：pending -> abnormal -> scheduled -> published -> cancelled，同类按内置平台顺序排
+  const catRank = { pending: 0, abnormal: 1, scheduled: 2, published: 3, cancelled: 4 };
+  const platRank = new Map(BUILTIN_PLATFORM_REGISTRY.map((p, idx) => [p.key, idx]));
+  tasks.sort((a, b) => {
+    const ca = catRank[a.category] ?? 9;
+    const cb = catRank[b.category] ?? 9;
+    if (ca !== cb) return ca - cb;
+    const pa = platRank.has(a.platformKey) ? platRank.get(a.platformKey) : 99;
+    const pb = platRank.has(b.platformKey) ? platRank.get(b.platformKey) : 99;
+    if (pa !== pb) return pa - pb;
+    return a.accountName.localeCompare(b.accountName, 'zh-CN');
+  });
+
+  // 计算默认勾选状态与同平台多账号冲突检测
+  const pendingTasks = tasks.filter((t) => t.category === 'pending');
+  const abnormalTasks = tasks.filter((t) => t.category === 'abnormal');
+  const seenPendingPlat = new Map();
+  const duplicatePlatNames = new Set();
+  const unresolvedPending = [];
+  const noWebPending = [];
+
+  for (const t of pendingTasks) {
+    if (t.noWebPublish) {
+      noWebPending.push(t);
+      t.defaultSelected = false;
+      continue;
+    }
+    if (!t.resolved) {
+      unresolvedPending.push(t);
+      t.defaultSelected = false;
+      continue;
+    }
+    const prevCount = seenPendingPlat.get(t.platformKey) || 0;
+    seenPendingPlat.set(t.platformKey, prevCount + 1);
+    if (prevCount >= 1) {
+      t.hasPlatformConflict = true;
+      t.defaultSelected = false;
+      duplicatePlatNames.add(t.platformCn);
+    } else {
+      t.defaultSelected = true;
+    }
+  }
+  // 把同平台多号的第一个也标出提示（但不取消它的默认勾选，方便用户分批先发第一批）
+  if (duplicatePlatNames.size > 0) {
+    for (const t of pendingTasks) {
+      if ((seenPendingPlat.get(t.platformKey) || 0) > 1) {
+        t.hasPlatformConflict = true;
+      }
+    }
+  }
+
+  // 品牌下可推荐的运营中账号（用于无 C 任务时快速勾选）
+  const suggestedBrandAccounts = [];
+  if (workBrand && z3Rows.length > 0) {
+    for (const ar of z3Rows) {
+      const af = ar.fields || {};
+      const br = cellText(af[fmAcc.brand]);
+      const st = cellText(af[fmAcc.status]);
+      if (br !== workBrand) continue;
+      if (st && !/运营中|启用|正常|Z310/i.test(st)) continue;
+      const accName = cellText(af[fmAcc.name]) || cellText(af[fmAcc.nickname]) || ar.record_id;
+      const platRaw = cellText(af[fmAcc.platform]);
+      const z3Url = fmAcc.publishUrl ? cellText(af[fmAcc.publishUrl]) : '';
+      const res = resolvePlatformTarget({
+        platformRaw: platRaw,
+        accountName: accName,
+        z3PublishUrl: z3Url,
+        customPlatforms: cfg.customPlatforms || {},
+        contentType: effectiveContentType,
+      });
+      if (res.noWebPublish) continue;
+      suggestedBrandAccounts.push({
+        accountRecordId: ar.record_id,
+        accountName: accName,
+        platformKey: res.platformKey,
+        platformCn: res.platformCn,
+        icon: res.icon,
+        publishUrl: res.publishUrl,
+        resolved: res.resolved,
+      });
+    }
+  }
+
+  const defaultSelectedCount = tasks.filter((t) => t.defaultSelected).length;
+
+  if (unresolvedPending.length > 0) {
+    anomalies.push({
+      code: 'UNRESOLVED_PLATFORM',
+      level: 'error',
+      blocking: true,
+      title: `有 ${unresolvedPending.length} 个待发布任务未识别到发布页链接`,
+      detail: `涉及账号：${unresolvedPending.map((t) => t.accountName).join('、')}。请在下方选择已有平台或输入发布页 URL（可一键记住供后续自动识别）。`,
+    });
+  }
+
+  if (noWebPending.length > 0) {
+    anomalies.push({
+      code: 'NO_WEB_PUBLISH_SKIPPED',
+      level: 'info',
+      blocking: false,
+      title: `已自动跳过 ${noWebPending.length} 个非 PC 网页渠道`,
+      detail: `账号：${noWebPending.map((t) => t.accountName).join('、')}（无 PC 发布后台）。`,
+    });
+  }
+
+  if (duplicatePlatNames.size > 0) {
+    anomalies.push({
+      code: 'DUPLICATE_PLATFORM_ACCOUNTS',
+      level: 'warn',
+      blocking: true,
+      title: `检测到同平台多账号待发（${Array.from(duplicatePlatNames).join('、')}）`,
+      detail: '浏览器同一站点共享登录态，同时打开容易串号；已默认勾选每平台第 1 个账号，请确认或分批打开。',
+    });
+  }
+
+  if (abnormalTasks.length > 0) {
+    anomalies.push({
+      code: 'ABNORMAL_TASKS_PRESENT',
+      level: 'warn',
+      blocking: true,
+      title: `有 ${abnormalTasks.length} 个任务处于审核未通过 / 发布隐藏状态`,
+      detail: `涉及：${abnormalTasks.map((t) => `${t.accountName}(${t.cStatus})`).join('、')}。可在下方按需勾选一并打开处理。`,
+    });
+  }
+
+  if (defaultSelectedCount === 0) {
+    const allPublished = tasks.length > 0 && tasks.every((t) => t.category === 'published' || t.category === 'scheduled' || t.category === 'cancelled');
+    anomalies.push({
+      code: 'NO_PENDING_TASKS',
+      level: allPublished ? 'info' : 'warn',
+      blocking: true,
+      title: allPublished ? '该作品的所有渠道任务均已发布或已定时' : '暂未找到可直接打开的待发布任务',
+      detail: allPublished
+        ? '如需补发或重新编辑，可在下方展开历史任务勾选打开。'
+        : tasks.length === 0
+          ? '当前作品下尚未生成 C 发布记录任务（请确认是否已在飞书点「✅ 审片通过·生成待发」），也可直接在下方手动勾选平台打开。'
+          : '请先处理上方未识别平台或手动勾选下方任务后再打开。',
+    });
+  }
+
+  const maxAutoTabs = cfg.batchMaxAutoTabs || 6;
+  if (defaultSelectedCount > maxAutoTabs) {
+    anomalies.push({
+      code: 'TOO_MANY_TABS',
+      level: 'warn',
+      blocking: true,
+      title: `待打开平台数（${defaultSelectedCount} 个）超过自动打开上限（${maxAutoTabs} 个）`,
+      detail: '为防止浏览器瞬间弹出过多标签页卡顿，已暂停自动跳转，请勾选本次要打开的平台。',
+    });
+  }
+
+  const hasBlockingAnomaly = anomalies.some((a) => a.blocking);
+  const recommendedAction =
+    !hasBlockingAnomaly && defaultSelectedCount > 0 && !cfg.batchConfirmAlways ? 'auto_open' : 'manual_select';
+
+  return {
+    ok: true,
+    configured: true,
+    batchConfirmAlways: Boolean(cfg.batchConfirmAlways),
+    batchMaxAutoTabs: maxAutoTabs,
+    work: workInfo,
+    tasks,
+    suggestedBrandAccounts,
+    availablePlatforms,
+    customPlatforms: cfg.customPlatforms || {},
+    counts: {
+      total: tasks.length,
+      pending: pendingTasks.length,
+      abnormal: abnormalTasks.length,
+      scheduled: tasks.filter((t) => t.category === 'scheduled').length,
+      published: tasks.filter((t) => t.category === 'published').length,
+      cancelled: tasks.filter((t) => t.category === 'cancelled').length,
+      defaultSelected: defaultSelectedCount,
+    },
+    anomalies,
+    recommendedAction,
+  };
+}
+
+async function saveCustomPlatformMapping({ key = '', url = '' } = {}) {
+  const cleanKey = String(key || '').trim();
+  const cleanUrl = String(url || '').trim();
+  if (!cleanKey) throw new Error('平台名称或关键词不能为空');
+  if (!isValidHttpUrl(cleanUrl)) throw new Error('发布页链接必须以 http:// 或 https:// 开头');
+  const cfg = await loadFeishuConfig();
+  const nextPlatforms = { ...(cfg.customPlatforms || {}), [cleanKey]: cleanUrl };
+  const saved = await saveFeishuConfig({ ...cfg, customPlatforms: nextPlatforms });
+  return { ok: true, key: cleanKey, url: cleanUrl, customPlatforms: saved.customPlatforms };
+}
+
 self.PPFFeishuClient = {
+  BUILTIN_PLATFORM_REGISTRY,
   loadFeishuConfig,
   saveFeishuConfig,
   exportFeishuConfigCode,
@@ -2279,6 +3121,11 @@ self.PPFFeishuClient = {
   syncPrePublishToFeishu,
   queryFeishuReviewQueue,
   approveWorkReviewInFeishu,
+  queryFeishuBatchPublishPlan,
+  saveCustomPlatformMapping,
+  resolvePlatformTarget,
+  classifyPublishTaskStatus,
+  listAvailablePlatformsForUI,
   buildCTasksMapByBId,
   extractCleanWorkSlug,
   buildSafeWriteFields,

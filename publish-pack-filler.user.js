@@ -1,8 +1,8 @@
 // ==UserScript==
 // @name         全平台半自动发布助手
 // @namespace    https://local.aihub.publish-pack-filler
-// @version      2.5.5
-// @description  全平台半自动发布与四端数据安全采集助手：内置飞书/Lark纯JS直连（防429平滑限流）、Cutcheck右侧统一审片工作台、三态吸顶排期防撞同步与发后时间确认补同步
+// @version      2.6.0
+// @description  全平台半自动发布与四端数据安全采集助手：支持飞书B表一键批量打开全部未发布平台（可扩展新平台+中转页异常选择+多Tab精准防串台）、飞书纯JS直连与Cutcheck右侧审片工作台
 // @author       Jing & Antigravity
 // @match        https://creator.xiaohongshu.com/*
 // @match        https://creator.douyin.com/*
@@ -54,7 +54,7 @@
   const STORAGE_KEY_PENDING_CUTCHECK = 'ppf_pending_cutcheck_v1';
   const STORAGE_KEY_CUTCHECK_BOUND = 'ppf_cutcheck_bound_v1';
   const FEISHU_FEEDBACK_FORM_URL = 'https://my.feishu.cn/share/base/shrcnRMlf6gosr0Werh6Oazu3Q9';
-  const EXT_FALLBACK_VERSION = '2.5.5';
+  const EXT_FALLBACK_VERSION = '2.6.0';
   const EXPORT_DEDUP_WINDOW_MS = 12 * 3600 * 1000; // 12 小时防重窗口
   const CROSS_COVER_PREFIX = 'ppf_xcover_v1::';
   const BRIDGE_DEFAULT_URL = 'http://127.0.0.1:8765';
@@ -2671,6 +2671,84 @@
     let availableMdFiles = [];
     let coverBlobsMap = await loadCoversCrossPlatform();
 
+    // 读取当前标签页专属的飞书发布绑定上下文（批量多端同时打开时确保各 Tab 独立绑定对应 C 记录与账号，零串台）
+    let tabLaunchContext = null;
+    if (IS_CHROME_EXT && chrome.runtime?.sendMessage) {
+      try {
+        const ctxResp = await sendExtMessage({ type: 'PPF_GET_TAB_CONTEXT' });
+        if (ctxResp?.context && typeof ctxResp.context === 'object') {
+          tabLaunchContext = ctxResp.context;
+        }
+      } catch {
+        tabLaunchContext = null;
+      }
+    }
+
+    function inferAccountPlatformKeyFront(acctText = '') {
+      const s = String(acctText || '').trim().toLowerCase();
+      if (!s) return '';
+      if (/小红书|红书|xiaohongshu|^xhs\b/.test(s)) return 'xiaohongshu';
+      if (/视频号|微信视频|weixin_channels|^sph\b|^wx\b/.test(s)) return 'weixin';
+      if (/抖音|douyin|^dy\b/.test(s)) return 'douyin';
+      if (/b站|哔哩|bilibili|^bili\b/.test(s)) return 'bilibili';
+      if (/快手|kuaishou|^ks\b/.test(s)) return 'kuaishou';
+      if (/公众号|小绿书|weixin_mp|^mp\b/.test(s)) return 'weixin_mp';
+      if (/知乎|zhihu/.test(s)) return 'zhihu';
+      if (/微博|weibo/.test(s)) return 'weibo';
+      if (/youtube|油管|^yt\b/.test(s)) return 'youtube';
+      return '';
+    }
+
+    function getEffectivePlatformBinding() {
+      const isPreset = Boolean(currentPack.meta?.isPresetDefault);
+      if (isPreset) {
+        return { bRecordId: '', cRecordId: '', cSerialNo: '', accountName: '', accountRecordId: '', workSlug: '' };
+      }
+      // 优先级 1：当前标签页专属 Tab Context（由批量/单平台打开时由 background.js 按 tabId 精确绑定）
+      if (tabLaunchContext && (!tabLaunchContext.platformKey || tabLaunchContext.platformKey === platform)) {
+        return {
+          bRecordId: tabLaunchContext.bRecordId || currentPack.meta?.bRecordId || '',
+          cRecordId: tabLaunchContext.cRecordId || '',
+          cSerialNo: tabLaunchContext.cSerialNo || '',
+          accountName: tabLaunchContext.accountName || '',
+          accountRecordId: tabLaunchContext.accountRecordId || '',
+          workSlug:
+            tabLaunchContext.workSlug ||
+            currentPack.meta?.workSlug ||
+            extractWorkSlugFront(currentPack.meta?.baseDir || currentPack.meta?.packTitle || ''),
+        };
+      }
+      // 优先级 2：发布包 meta 内按平台隔离存储的任务字典（刷新标签页或 Tampermonkey 模式下同样防串台）
+      const byPlat = currentPack.meta?.tasksByPlatform?.[platform];
+      if (byPlat && typeof byPlat === 'object') {
+        return {
+          bRecordId: byPlat.bRecordId || currentPack.meta?.bRecordId || '',
+          cRecordId: byPlat.cRecordId || '',
+          cSerialNo: byPlat.cSerialNo || '',
+          accountName: byPlat.accountName || '',
+          accountRecordId: byPlat.accountRecordId || '',
+          workSlug:
+            byPlat.workSlug ||
+            currentPack.meta?.workSlug ||
+            extractWorkSlugFront(currentPack.meta?.baseDir || currentPack.meta?.packTitle || ''),
+        };
+      }
+      // 优先级 3：传统单平台顶层 meta 兜底（若顶层 targetAccount 明确属于其他平台则自动剥离，避免跨端串号）
+      const rawAcct = currentPack.meta?.targetAccount || '';
+      const inferredPlat = inferAccountPlatformKeyFront(rawAcct);
+      const isCrossPlatMismatch = Boolean(inferredPlat && platform && inferredPlat !== platform);
+      return {
+        bRecordId: currentPack.meta?.bRecordId || '',
+        cRecordId: isCrossPlatMismatch ? '' : currentPack.meta?.cRecordId || '',
+        cSerialNo: isCrossPlatMismatch ? '' : currentPack.meta?.cSerialNo || '',
+        accountName: isCrossPlatMismatch ? '' : rawAcct,
+        accountRecordId: '',
+        workSlug:
+          currentPack.meta?.workSlug ||
+          extractWorkSlugFront(currentPack.meta?.baseDir || currentPack.meta?.packTitle || ''),
+      };
+    }
+
     // 确保所有已缓存配图全部合入封面池，并按真实像素宽高更新比例（即使文件名未带 16x9/3x4 也能精准识别！）
     async function hydrateCoversFromBlobs() {
       if (!coverBlobsMap.size) return false;
@@ -4975,11 +5053,10 @@
 
       feishuState.loading = true;
       const isPreset = Boolean(currentPack.meta?.isPresetDefault);
-      // 飞书点击「🚀 去发布」显式带入的 targetAccount 优先级高于页面嗅探，杜绝视频号 Wujie 延迟/切号串台！
-      const acct = (!isPreset && currentPack.meta?.targetAccount) || detectLoggedInAccountShort() || 'auto';
-      const workSlug = isPreset
-        ? ''
-        : currentPack.meta?.workSlug || extractWorkSlugFront(currentPack.meta?.baseDir || currentPack.meta?.packTitle || '');
+      const boundCtx = getEffectivePlatformBinding();
+      // 飞书点击「🚀 去发布 / 一键多端发布」显式带入的 Tab 专属账号优先级高于页面嗅探，杜绝视频号 Wujie 延迟与多端并发串台！
+      const acct = boundCtx.accountName || detectLoggedInAccountShort() || 'auto';
+      const workSlug = boundCtx.workSlug || '';
       const { pageRawTitle, actualTitle } = readCurrentFormTitleAndBody();
       const schedInfo = detectPagePublishModeAndTime();
 
@@ -4991,9 +5068,9 @@
       } else if (prePubState.selectedWorkKey.startsWith('c:')) {
         explicitCId = prePubState.selectedWorkKey.slice(2);
       } else if (!isPreset && prePubState.selectedWorkKey === 'auto') {
-        explicitBId = currentPack.meta?.bRecordId || '';
-        explicitCId = currentPack.meta?.cRecordId || '';
-        explicitCSerialNo = currentPack.meta?.cSerialNo || '';
+        explicitBId = boundCtx.bRecordId || '';
+        explicitCId = boundCtx.cRecordId || '';
+        explicitCSerialNo = boundCtx.cSerialNo || '';
       }
 
       try {
@@ -5002,7 +5079,7 @@
           params: {
             platform,
             account: acct,
-            accountRecordId: prePubState.selectedAccountId || '',
+            accountRecordId: prePubState.selectedAccountId || boundCtx.accountRecordId || '',
             workSlug,
             bRecordId: explicitBId,
             cRecordId: explicitCId,
@@ -5068,16 +5145,14 @@
       render();
 
       const isPreset = Boolean(currentPack.meta?.isPresetDefault);
-      const acct = (!isPreset && currentPack.meta?.targetAccount) || detectLoggedInAccountShort() || 'auto';
+      const boundCtx = getEffectivePlatformBinding();
+      const acct = boundCtx.accountName || detectLoggedInAccountShort() || 'auto';
       const schedInfo = detectPagePublishModeAndTime();
       const { actualTitle, actualBody, actualTags } = readCurrentFormTitleAndBody();
       const effCand = getEffectiveFeishuCandidate();
       const isCreateNew = prePubState.selectedWorkKey === 'new';
 
-      const workSlug = isCreateNew
-        ? ''
-        : effCand?.slug ||
-          (isPreset ? '' : currentPack.meta?.workSlug || extractWorkSlugFront(currentPack.meta?.baseDir || ''));
+      const workSlug = isCreateNew ? '' : effCand?.slug || boundCtx.workSlug || '';
 
       // 若本机已加载真实本地发布包（非预设、非空、非云端兜底），同步时顺手生成标准 PublishPack JSON 备份到飞书 B 表，供其他设备免 NAS 兜底！
       let packSnapshotJson = '';
@@ -5103,12 +5178,12 @@
           payload: {
             platform,
             account: acct,
-            accountRecordId: prePubState.selectedAccountId || feishuState.accountId || '',
+            accountRecordId: prePubState.selectedAccountId || feishuState.accountId || boundCtx.accountRecordId || '',
             mode: schedInfo.mode,
             plannedAt: schedInfo.plannedAt,
-            bRecordId: isCreateNew ? '' : effCand?.bRecordId || (isPreset ? '' : currentPack.meta?.bRecordId || ''),
-            cRecordId: isCreateNew ? '' : effCand?.cRecordId || (isPreset ? '' : currentPack.meta?.cRecordId || ''),
-            cSerialNo: isCreateNew ? '' : effCand?.cSerialNo || (isPreset ? '' : currentPack.meta?.cSerialNo || ''),
+            bRecordId: isCreateNew ? '' : effCand?.bRecordId || boundCtx.bRecordId || '',
+            cRecordId: isCreateNew ? '' : effCand?.cRecordId || boundCtx.cRecordId || '',
+            cSerialNo: isCreateNew ? '' : effCand?.cSerialNo || boundCtx.cSerialNo || '',
             createNewWork: isCreateNew,
             workSlug,
             workLabel: isCreateNew ? actualTitle : effCand?.label || (isPreset ? actualTitle : currentPack.meta?.packTitle || ''),
@@ -6142,11 +6217,24 @@
                           ? `<div style="display:flex; flex-direction:column; gap:6px;">
                               <div class="ppf-compact-row" style="font-size:11.5px; font-weight:700; color:${hdColor};">
                                 <span>📋 发布任务（待发 ${pendingTaskCnt} · 已发 ${doneTaskCnt}）</span>
-                                <button class="ppf-btn" id="ppf-cc-refresh-tasks-btn" ${
-                                  ccState.loadingTasks ? 'disabled' : ''
-                                } style="padding:2px 8px; font-size:11px; border-color:rgba(16,185,129,0.45); color:${hdColor}; font-weight:700;" title="拉取各平台最新任务发布状态（已发布自动置灰）">${
-                              ccState.loadingTasks ? '⏳ 刷新中...' : '🔄 刷新任务'
-                            }</button>
+                                <div class="ppf-row-nowrap" style="gap:5px;">
+                                  ${
+                                    pendingTaskCnt > 0
+                                      ? `<a class="ppf-btn ppf-btn-accent" href="${escapeHtml(
+                                          `${BRIDGE_DEFAULT_URL}/open?mode=batch&dir=${encodeURIComponent(
+                                            cur.slug || ''
+                                          )}&bid=${encodeURIComponent(cur.bRecordId || '')}&project=${encodeURIComponent(
+                                            cur.title || ''
+                                          )}`
+                                        )}" target="_blank" rel="noopener noreferrer" style="padding:2px 8px; font-size:11px; font-weight:700; text-decoration:none;" title="一次性打开该作品所有未发布平台后台（遇异常自动在中转页提示选择）">🚀 一键全开 (${pendingTaskCnt})</a>`
+                                      : ''
+                                  }
+                                  <button class="ppf-btn" id="ppf-cc-refresh-tasks-btn" ${
+                                    ccState.loadingTasks ? 'disabled' : ''
+                                  } style="padding:2px 8px; font-size:11px; border-color:rgba(16,185,129,0.45); color:${hdColor}; font-weight:700;" title="拉取各平台最新任务发布状态（已发布自动置灰）">${
+                                ccState.loadingTasks ? '⏳ 刷新中...' : '🔄 刷新任务'
+                              }</button>
+                                </div>
                               </div>
                               ${
                                 cTasks.length > 0
@@ -8161,6 +8249,12 @@
       return;
     }
 
+    const batchEl = document.getElementById('ppf-batch-launchpad');
+    if (batchEl) {
+      await handleBatchLaunchpad(batchEl);
+      return;
+    }
+
     const launchEl = document.getElementById('ppf-feishu-launchpad');
     // 严格校验标识：普通本地开发项目 (localhost:3000/5173 等) 绝不挂载任何东西！
     if (!launchEl) return;
@@ -8191,170 +8285,23 @@
     const launchCId = launchEl.getAttribute('data-c-record-id') || qsCId || '';
     const launchCSerialNo = launchEl.getAttribute('data-c-serial-no') || qsCSerialNo || '';
     const launchBId = launchEl.getAttribute('data-b-record-id') || qsBId || '';
+    const launchSite = launchEl.getAttribute('data-site') || '';
 
+    let syncInfo = { ok: false, localMissing: false, coverCount: 0, effSlug: launchSlug, effAccount: launchAccount, effBId: launchBId, effCId: launchCId, effCSerialNo: launchCSerialNo };
     try {
       setLaunchMsg('⏳ 正在将当前作品《发布包》与配图透传至插件...');
-      const origin = location.origin;
-      const res = await fetch(`${origin}/api/pack`, { cache: 'no-store' });
-      if (res.ok) {
-        const data = await res.json();
-        const effAccount = launchAccount || data.targetAccount || '';
-        const effSlug = launchSlug || data.workSlug || extractWorkSlugFront(data.baseDir || data.folderName || '');
-        const effCId = launchCId || data.cRecordId || '';
-        const effCSerialNo = launchCSerialNo || data.cSerialNo || '';
-        const effBId = launchBId || data.bRecordId || '';
-
-        if (data.localMissing) {
-          await xStorageClearByPrefix(CROSS_COVER_PREFIX);
-          const cloudStub = {
-            meta: {
-              isPresetDefault: false,
-              packTitle: effSlug || '待从飞书拉取云端文案...',
-              mdFileName: '☁️ 飞书云端关联模式',
-              format: 'cloud_pending',
-              contentType: 'video',
-              baseDir: '',
-              workSlug: effSlug,
-              cRecordId: effCId,
-              cSerialNo: effCSerialNo,
-              bRecordId: effBId,
-              targetAccount: effAccount,
-              localMissing: true,
-              cloudFallback: true,
-              updatedAt: new Date().toISOString(),
-            },
-            covers: [],
-            images: [],
-            platforms: {},
-          };
-          await xStorageSet(STORAGE_KEY_PACK, JSON.stringify(cloudStub));
-          const curSettings = await loadSettings();
-          curSettings.lastBridgeVersion = data.packVersion || '';
-          curSettings.selectedTitleIdx = -1;
-          curSettings.selectedCoverByPlat = {};
-          await xStorageSet(STORAGE_KEY_SETTINGS, JSON.stringify(curSettings));
-          setLaunchMsg('☁️ 本机暂无该目录，已绑定飞书排期并在目标发布页自动拉取云端兜底文案...');
-        } else {
-          const records = [];
-          if (Array.isArray(data.covers) && data.covers.length > 0) {
-            for (const rel of data.covers) {
-              try {
-                const imgRes = await fetch(`${origin}/api/file?path=${encodeURIComponent(rel)}`, { cache: 'no-store' });
-                if (imgRes.ok) {
-                  const blob = await imgRes.blob();
-                  records.push({ relPath: rel, blob });
-                }
-              } catch {
-                // ignore
-              }
-            }
-            await saveCoversCrossPlatform(records);
-          } else {
-            await xStorageClearByPrefix(CROSS_COVER_PREFIX);
-          }
-
-          let fileName = data.packFile || data.mdFile || '';
-          let rawContent = data.content || data.markdown || '';
-          if (!isValidPublishPackContent(fileName, rawContent)) {
-            fileName = '';
-            rawContent = '';
-            for (const candName of FALLBACK_PACK_PROBE_NAMES) {
-              try {
-                const fbRes = await fetch(`${origin}/api/file?path=${encodeURIComponent(candName)}`, { cache: 'no-store' });
-                if (fbRes.ok) {
-                  const fbText = await fbRes.text();
-                  if (isValidPublishPackContent(candName, fbText)) {
-                    fileName = candName.split('/').pop() || candName;
-                    rawContent = fbText;
-                    break;
-                  }
-                }
-              } catch {
-                // continue probing
-              }
-            }
-          }
-          let parsed = null;
-          if (rawContent) {
-            const safeName = fileName || 'publish.pack.json';
-            const isJson = /\.json$/i.test(safeName) || stripJsonCodeFence(rawContent).startsWith('{');
-            parsed = isJson
-              ? parsePublishPackJson(rawContent, { fileName: safeName, sourceLabel: safeName, baseDir: data.baseDir || '' })
-              : parsePublishPackMarkdown(rawContent, { mdFileName: safeName, sourceLabel: safeName, baseDir: data.baseDir || '' });
-
-            if (!isJson && data.subMarkdowns && typeof data.subMarkdowns === 'object') {
-              for (const [subPath, subText] of Object.entries(data.subMarkdowns)) {
-                const subData = parseSinglePlatformMarkdown(subText);
-                if (subPath.includes('小红书') && subData.body) {
-                  parsed.platforms.xiaohongshu.title = subData.title || parsed.platforms.xiaohongshu.title;
-                  parsed.platforms.xiaohongshu.body = subData.body;
-                  parsed.platforms.xiaohongshu.tags = subData.tags;
-                } else if (subPath.includes('抖音') && subData.body) {
-                  parsed.platforms.douyin.title = subData.title || parsed.platforms.douyin.title;
-                  parsed.platforms.douyin.body = subData.body;
-                  parsed.platforms.douyin.tags = subData.tags;
-                } else if (subPath.includes('B站') && subData.body) {
-                  parsed.platforms.bilibili.title = subData.title || parsed.platforms.bilibili.title;
-                  parsed.platforms.bilibili.body = subData.body;
-                } else if (subPath.includes('视频号') && subData.body) {
-                  if (subData.title) {
-                    parsed.platforms.weixin.shortTitleRaw = subData.title;
-                    parsed.platforms.weixin.shortTitleClean = sanitizeWeixinShortTitle(subData.title);
-                  }
-                  parsed.platforms.weixin.body = subData.body;
-                  parsed.platforms.weixin.tags = subData.tags;
-                }
-              }
-            }
-          } else if (data.folderName || records.length > 0) {
-            parsed = {
-              meta: {
-                packTitle: data.folderName || '已定位作品目录',
-                mdFileName: '（仅媒体目录）',
-                format: 'empty',
-                contentType: 'video',
-                baseDir: data.baseDir || '',
-                updatedAt: new Date().toISOString(),
-              },
-              covers: [],
-              images: [],
-              platforms: {},
-            };
-          }
-
-          if (parsed) {
-            parsed.meta = {
-              ...(parsed.meta || {}),
-              isPresetDefault: false,
-              workSlug: effSlug,
-              cRecordId: effCId,
-              cSerialNo: effCSerialNo,
-              bRecordId: effBId,
-              targetAccount: effAccount,
-              localMissing: false,
-              cloudFallback: false,
-            };
-            if (records.length > 0 && parsed.meta?.contentType !== 'image_post') {
-              const recMap = new Map(records.map((r) => [r.relPath, r.blob]));
-              parsed.covers = mergeCoversWithBlobs(parsed.covers, recMap, false);
-              for (const c of parsed.covers) {
-                const b = findBlobFlexible(recMap, c.relPath);
-                if (b) {
-                  c.ratio = await detectImageBlobRatio(b, c.ratio);
-                  c._ratioVerified = true;
-                }
-              }
-            }
-            await xStorageSet(STORAGE_KEY_PACK, JSON.stringify(parsed));
-
-            const curSettings = await loadSettings();
-            curSettings.lastBridgeVersion = data.packVersion || '';
-            curSettings.selectedTitleIdx = -1;
-            curSettings.selectedCoverByPlat = {};
-            await xStorageSet(STORAGE_KEY_SETTINGS, JSON.stringify(curSettings));
-          }
-          setLaunchMsg(`✅ 透传完成（含 ${records.length} 张配图）！正在前往目标发布后台...`);
-        }
+      syncInfo = await syncBridgePackToExtensionStorage({
+        origin: location.origin,
+        launchAccount,
+        launchSlug,
+        launchCId,
+        launchCSerialNo,
+        launchBId,
+      });
+      if (syncInfo.localMissing) {
+        setLaunchMsg('☁️ 本机暂无该目录，已绑定飞书排期并在目标发布页自动拉取云端兜底文案...');
+      } else {
+        setLaunchMsg(`✅ 透传完成（含 ${syncInfo.coverCount} 张配图）！正在前往目标发布后台...`);
       }
     } catch {
       // 即使目录内暂无发布包文档，仍正常执行页面跳转
@@ -8374,7 +8321,37 @@
       // Chrome 插件模式下：由后台 Service Worker 执行原生 chrome.tabs.create 并关闭本跳板页，
       // 确保目标页面请求头为 Sec-Fetch-Site: none、零 Referer、history.length === 1，与浏览器书签点击进入完全一致！
       if (IS_CHROME_EXT && chrome.runtime?.sendMessage) {
-        chrome.runtime.sendMessage({ type: 'PPF_NAVIGATE_CLEAN_TABS', urls: targetUrls }, (resp) => {
+        const siteToPlatKey = {
+          dy: 'douyin',
+          douyin: 'douyin',
+          wx: 'weixin',
+          weixin: 'weixin',
+          sph: 'weixin',
+          xhs: 'xiaohongshu',
+          xiaohongshu: 'xiaohongshu',
+          bili: 'bilibili',
+          bilibili: 'bilibili',
+          ks: 'kuaishou',
+          kuaishou: 'kuaishou',
+          mp: 'weixin_mp',
+          weixin_mp: 'weixin_mp',
+          zhihu: 'zhihu',
+          weibo: 'weibo',
+          yt: 'youtube',
+          youtube: 'youtube',
+        };
+        const tabContext =
+          targetUrls.length === 1
+            ? {
+                platformKey: siteToPlatKey[String(launchSite || '').toLowerCase()] || '',
+                accountName: syncInfo.effAccount || launchAccount || '',
+                bRecordId: syncInfo.effBId || launchBId || '',
+                cRecordId: syncInfo.effCId || launchCId || '',
+                cSerialNo: syncInfo.effCSerialNo || launchCSerialNo || '',
+                workSlug: syncInfo.effSlug || launchSlug || '',
+              }
+            : null;
+        chrome.runtime.sendMessage({ type: 'PPF_NAVIGATE_CLEAN_TABS', urls: targetUrls, tabContext }, (resp) => {
           if (!resp || !resp.ok) {
             navigateNoReferrer(targetUrls[0]);
           }
@@ -8385,6 +8362,1030 @@
     } else {
       setLaunchMsg('✅ Finder 已定位文件，且新作品已同步至所有已打开的发布页面！可关闭此标签页。');
     }
+  }
+
+  async function syncBridgePackToExtensionStorage({
+    origin = location.origin,
+    launchAccount = '',
+    launchSlug = '',
+    launchCId = '',
+    launchCSerialNo = '',
+    launchBId = '',
+    tasksByPlatform = null,
+  } = {}) {
+    const res = await fetch(`${origin}/api/pack`, { cache: 'no-store' });
+    if (!res.ok) {
+      return {
+        ok: false,
+        localMissing: true,
+        coverCount: 0,
+        contentType: 'video',
+        effAccount: launchAccount,
+        effSlug: launchSlug,
+        effCId: launchCId,
+        effCSerialNo: launchCSerialNo,
+        effBId: launchBId,
+        pack: null,
+      };
+    }
+    const data = await res.json();
+    const effAccount = launchAccount || data.targetAccount || '';
+    const effSlug = launchSlug || data.workSlug || extractWorkSlugFront(data.baseDir || data.folderName || '');
+    const effCId = launchCId || data.cRecordId || '';
+    const effCSerialNo = launchCSerialNo || data.cSerialNo || '';
+    const effBId = launchBId || data.bRecordId || '';
+
+    if (data.localMissing) {
+      await xStorageClearByPrefix(CROSS_COVER_PREFIX);
+      const cloudStub = {
+        meta: {
+          isPresetDefault: false,
+          packTitle: effSlug || '待从飞书拉取云端文案...',
+          mdFileName: '☁️ 飞书云端关联模式',
+          format: 'cloud_pending',
+          contentType: 'video',
+          baseDir: '',
+          workSlug: effSlug,
+          cRecordId: effCId,
+          cSerialNo: effCSerialNo,
+          bRecordId: effBId,
+          targetAccount: effAccount,
+          ...(tasksByPlatform ? { tasksByPlatform } : {}),
+          localMissing: true,
+          cloudFallback: true,
+          updatedAt: new Date().toISOString(),
+        },
+        covers: [],
+        images: [],
+        platforms: {},
+      };
+      await xStorageSet(STORAGE_KEY_PACK, JSON.stringify(cloudStub));
+      const curSettings = await loadSettings();
+      curSettings.lastBridgeVersion = data.packVersion || '';
+      curSettings.selectedTitleIdx = -1;
+      curSettings.selectedCoverByPlat = {};
+      await xStorageSet(STORAGE_KEY_SETTINGS, JSON.stringify(curSettings));
+      return {
+        ok: true,
+        localMissing: true,
+        coverCount: 0,
+        contentType: 'video',
+        effAccount,
+        effSlug,
+        effCId,
+        effCSerialNo,
+        effBId,
+        pack: cloudStub,
+      };
+    }
+
+    const records = [];
+    if (Array.isArray(data.covers) && data.covers.length > 0) {
+      for (const rel of data.covers) {
+        try {
+          const imgRes = await fetch(`${origin}/api/file?path=${encodeURIComponent(rel)}`, { cache: 'no-store' });
+          if (imgRes.ok) {
+            const blob = await imgRes.blob();
+            records.push({ relPath: rel, blob });
+          }
+        } catch {
+          // ignore
+        }
+      }
+      await saveCoversCrossPlatform(records);
+    } else {
+      await xStorageClearByPrefix(CROSS_COVER_PREFIX);
+    }
+
+    let fileName = data.packFile || data.mdFile || '';
+    let rawContent = data.content || data.markdown || '';
+    if (!isValidPublishPackContent(fileName, rawContent)) {
+      fileName = '';
+      rawContent = '';
+      for (const candName of FALLBACK_PACK_PROBE_NAMES) {
+        try {
+          const fbRes = await fetch(`${origin}/api/file?path=${encodeURIComponent(candName)}`, { cache: 'no-store' });
+          if (fbRes.ok) {
+            const fbText = await fbRes.text();
+            if (isValidPublishPackContent(candName, fbText)) {
+              fileName = candName.split('/').pop() || candName;
+              rawContent = fbText;
+              break;
+            }
+          }
+        } catch {
+          // continue probing
+        }
+      }
+    }
+
+    let parsed = null;
+    if (rawContent) {
+      const safeName = fileName || 'publish.pack.json';
+      const isJson = /\.json$/i.test(safeName) || stripJsonCodeFence(rawContent).startsWith('{');
+      parsed = isJson
+        ? parsePublishPackJson(rawContent, { fileName: safeName, sourceLabel: safeName, baseDir: data.baseDir || '' })
+        : parsePublishPackMarkdown(rawContent, { mdFileName: safeName, sourceLabel: safeName, baseDir: data.baseDir || '' });
+
+      if (!isJson && data.subMarkdowns && typeof data.subMarkdowns === 'object') {
+        for (const [subPath, subText] of Object.entries(data.subMarkdowns)) {
+          const subData = parseSinglePlatformMarkdown(subText);
+          if (subPath.includes('小红书') && subData.body) {
+            parsed.platforms.xiaohongshu.title = subData.title || parsed.platforms.xiaohongshu.title;
+            parsed.platforms.xiaohongshu.body = subData.body;
+            parsed.platforms.xiaohongshu.tags = subData.tags;
+          } else if (subPath.includes('抖音') && subData.body) {
+            parsed.platforms.douyin.title = subData.title || parsed.platforms.douyin.title;
+            parsed.platforms.douyin.body = subData.body;
+            parsed.platforms.douyin.tags = subData.tags;
+          } else if (subPath.includes('B站') && subData.body) {
+            parsed.platforms.bilibili.title = subData.title || parsed.platforms.bilibili.title;
+            parsed.platforms.bilibili.body = subData.body;
+          } else if (subPath.includes('视频号') && subData.body) {
+            if (subData.title) {
+              parsed.platforms.weixin.shortTitleRaw = subData.title;
+              parsed.platforms.weixin.shortTitleClean = sanitizeWeixinShortTitle(subData.title);
+            }
+            parsed.platforms.weixin.body = subData.body;
+            parsed.platforms.weixin.tags = subData.tags;
+          }
+        }
+      }
+    } else if (data.folderName || records.length > 0) {
+      parsed = {
+        meta: {
+          packTitle: data.folderName || '已定位作品目录',
+          mdFileName: '（仅媒体目录）',
+          format: 'empty',
+          contentType: 'video',
+          baseDir: data.baseDir || '',
+          updatedAt: new Date().toISOString(),
+        },
+        covers: [],
+        images: [],
+        platforms: {},
+      };
+    }
+
+    if (parsed) {
+      parsed.meta = {
+        ...(parsed.meta || {}),
+        isPresetDefault: false,
+        workSlug: effSlug,
+        cRecordId: effCId,
+        cSerialNo: effCSerialNo,
+        bRecordId: effBId,
+        targetAccount: effAccount,
+        ...(tasksByPlatform ? { tasksByPlatform } : {}),
+        localMissing: false,
+        cloudFallback: false,
+      };
+      if (records.length > 0 && parsed.meta?.contentType !== 'image_post') {
+        const recMap = new Map(records.map((r) => [r.relPath, r.blob]));
+        parsed.covers = mergeCoversWithBlobs(parsed.covers, recMap, false);
+        for (const c of parsed.covers) {
+          const b = findBlobFlexible(recMap, c.relPath);
+          if (b) {
+            c.ratio = await detectImageBlobRatio(b, c.ratio);
+            c._ratioVerified = true;
+          }
+        }
+      }
+      await xStorageSet(STORAGE_KEY_PACK, JSON.stringify(parsed));
+
+      const curSettings = await loadSettings();
+      curSettings.lastBridgeVersion = data.packVersion || '';
+      curSettings.selectedTitleIdx = -1;
+      curSettings.selectedCoverByPlat = {};
+      await xStorageSet(STORAGE_KEY_SETTINGS, JSON.stringify(curSettings));
+    }
+
+    return {
+      ok: true,
+      localMissing: false,
+      coverCount: records.length,
+      contentType: parsed?.meta?.contentType || 'video',
+      effAccount,
+      effSlug,
+      effCId,
+      effCSerialNo,
+      effBId,
+      pack: parsed,
+    };
+  }
+
+  // ==================== 多端批量发布中转调度页 (http://127.0.0.1:8765/open?mode=batch 或 /batch) ====================
+  async function handleBatchLaunchpad(batchEl) {
+    batchEl.setAttribute('data-ext-handled', '1');
+
+    const statusBanner = document.getElementById('ppf-batch-status');
+    const statusTextEl = document.getElementById('ppf-batch-status-text');
+    const statusActionsEl = document.getElementById('ppf-batch-status-actions');
+    const anomaliesEl = document.getElementById('ppf-batch-anomalies');
+    const bodyEl = document.getElementById('ppf-batch-body');
+    const workMetaEl = document.getElementById('ppf-batch-work-meta');
+    const titleEl = document.getElementById('ppf-batch-title');
+    const finderBtn = document.getElementById('ppf-batch-finder-btn');
+    const refreshBtn = document.getElementById('ppf-batch-refresh-btn');
+    const optionsBtn = document.getElementById('ppf-batch-options-btn');
+
+    const urlQs = new URLSearchParams(window.location.search || '');
+    const qsDir = urlQs.get('dir') || urlQs.get('path') || '';
+    const qsBId = (urlQs.get('bid') || '').trim();
+    const qsProject = (urlQs.get('project') || urlQs.get('title') || '').trim();
+    const launchSlug = batchEl.getAttribute('data-work-slug') || extractWorkSlugFront(qsDir) || '';
+    const launchBId = batchEl.getAttribute('data-b-record-id') || qsBId || '';
+    const launchProject = batchEl.getAttribute('data-project') || qsProject || '';
+    const forceConfirmAttr = batchEl.getAttribute('data-force-confirm') === '1';
+
+    let explicitSites = [];
+    let explicitAccounts = [];
+    let fallbackPlatforms = [];
+    try {
+      explicitSites = JSON.parse(batchEl.getAttribute('data-explicit-sites') || '[]');
+    } catch {
+      explicitSites = [];
+    }
+    try {
+      explicitAccounts = JSON.parse(batchEl.getAttribute('data-explicit-accounts') || '[]');
+    } catch {
+      explicitAccounts = [];
+    }
+    try {
+      fallbackPlatforms = JSON.parse(batchEl.getAttribute('data-fallback-platforms') || '[]');
+    } catch {
+      fallbackPlatforms = [];
+    }
+
+    const setBanner = (text, tone = 'ok', actionHtml = '') => {
+      if (statusBanner) {
+        statusBanner.className = tone === 'err' ? 'status-banner err' : tone === 'warn' ? 'status-banner warn' : 'status-banner';
+      }
+      if (statusTextEl) statusTextEl.textContent = text;
+      if (statusActionsEl) statusActionsEl.innerHTML = actionHtml;
+    };
+
+    let countdownTimer = null;
+    const cancelAutoCountdown = () => {
+      if (countdownTimer) {
+        clearInterval(countdownTimer);
+        countdownTimer = null;
+      }
+    };
+
+    const batchState = {
+      syncInfo: null,
+      plan: null,
+      tasks: [],
+      selectedIds: new Set(),
+      openedIds: new Set(),
+      keepPageOpen: false,
+      editingUrlIds: new Set(),
+      autoOpenCancelled: false,
+      queryError: '',
+      availablePlatforms: fallbackPlatforms.map((p) => ({
+        key: p.key,
+        shortKey: p.shortKey,
+        cn: p.cn,
+        icon: p.icon || '🌐',
+        publishUrl: p.url || p.publishUrl || '',
+      })),
+    };
+
+    const isValidHttpUrlFront = (u) => /^https?:\/\/[^\s]+$/i.test(String(u || '').trim());
+
+    if (finderBtn) {
+      finderBtn.addEventListener('click', () => {
+        const targetDir = batchState.plan?.work?.slug || batchState.syncInfo?.effSlug || launchSlug || qsDir;
+        fetch(`${location.origin}/api/open-finder?dir=${encodeURIComponent(targetDir || '')}`, { cache: 'no-store' })
+          .then((r) => r.json())
+          .then((d) => {
+            if (d?.ok) setBanner(`📂 ${d.msg || '已在 Finder 打开目录'}`, 'ok');
+            else setBanner(`⚠️ ${d?.error || '打开目录失败'}`, 'warn');
+          })
+          .catch(() => setBanner('⚠️ 无法连接本地桥接服务打开目录', 'warn'));
+      });
+    }
+
+    if (optionsBtn) {
+      optionsBtn.addEventListener('click', () => {
+        if (IS_CHROME_EXT && chrome.runtime?.sendMessage) {
+          chrome.runtime.sendMessage({ type: 'PPF_OPEN_OPTIONS_PAGE' });
+        }
+      });
+    }
+
+    async function persistTasksByPlatformAndOpen(selectedTasks) {
+      cancelAutoCountdown();
+      const valid = selectedTasks.filter((t) => isValidHttpUrlFront(t.publishUrl));
+      if (!valid.length) {
+        setBanner('⚠️ 选中的任务均缺少有效发布页链接，请先选择平台或填入 http(s) 链接', 'warn');
+        return;
+      }
+
+      // 将本次批量打开的按平台映射一并写入 ppf_current_pack_v1，作为 Tab 刷新或油猴模式的防串台兜底
+      try {
+        const curPack = await loadPackState();
+        const tasksByPlatform = { ...(curPack.meta?.tasksByPlatform || {}) };
+        for (const t of valid) {
+          if (t.platformKey && !tasksByPlatform[t.platformKey]) {
+            tasksByPlatform[t.platformKey] = {
+              bRecordId: t.bRecordId || batchState.plan?.work?.bRecordId || launchBId || '',
+              cRecordId: t.cRecordId || '',
+              cSerialNo: t.cSerialNo || '',
+              accountName: t.accountName || '',
+              accountRecordId: t.accountRecordId || '',
+              workSlug: batchState.plan?.work?.slug || batchState.syncInfo?.effSlug || launchSlug || '',
+            };
+          }
+        }
+        curPack.meta = {
+          ...(curPack.meta || {}),
+          bRecordId: batchState.plan?.work?.bRecordId || curPack.meta?.bRecordId || launchBId || '',
+          workSlug: batchState.plan?.work?.slug || curPack.meta?.workSlug || launchSlug || '',
+          tasksByPlatform,
+        };
+        await xStorageSet(STORAGE_KEY_PACK, JSON.stringify(curPack));
+      } catch {
+        // ignore
+      }
+
+      const workSlugEff = batchState.plan?.work?.slug || batchState.syncInfo?.effSlug || launchSlug || '';
+      const workTitleEff = batchState.plan?.work?.title || launchProject || workSlugEff || '';
+      const payloadTasks = valid.map((t) => ({
+        url: String(t.publishUrl).trim(),
+        platformKey: t.platformKey || '',
+        platformCn: t.platformCn || '',
+        accountName: t.accountName || '',
+        accountRecordId: t.accountRecordId || '',
+        bRecordId: t.bRecordId || batchState.plan?.work?.bRecordId || launchBId || '',
+        cRecordId: t.cRecordId || '',
+        cSerialNo: t.cSerialNo || '',
+        workSlug: workSlugEff,
+        workTitle: workTitleEff,
+      }));
+
+      setBanner(`🚀 正在一次性打开 ${payloadTasks.length} 个平台发布后台并绑定各自飞书记录...`, 'ok');
+
+      if (IS_CHROME_EXT && chrome.runtime?.sendMessage) {
+        try {
+          const resp = await sendExtMessage({
+            type: 'PPF_OPEN_BATCH_TABS',
+            tasks: payloadTasks,
+            closeLaunchTab: !batchState.keepPageOpen,
+          });
+          for (const t of valid) batchState.openedIds.add(t.taskId);
+          if (resp?.failedCount > 0) {
+            setBanner(
+              `⚠️ 已打开 ${resp.openedCount} 个平台，${resp.failedCount} 个打开失败，请检查下方链接后重试`,
+              'warn'
+            );
+          } else {
+            setBanner(
+              `✅ 已打开 ${resp?.openedCount || payloadTasks.length} 个平台发布页（各标签页已独立绑定对应飞书记录）！`,
+              'ok'
+            );
+          }
+          renderBatchUI();
+        } catch (err) {
+          setBanner(`❌ 批量打开失败：${err?.message || err}`, 'err');
+        }
+      } else {
+        for (const t of payloadTasks) {
+          window.open(t.url, '_blank', 'noopener,noreferrer');
+        }
+        for (const t of valid) batchState.openedIds.add(t.taskId);
+        setBanner(`✅ 已尝试打开 ${payloadTasks.length} 个发布页（非扩展模式，如被拦截请放行弹窗）`, 'ok');
+        renderBatchUI();
+      }
+    }
+
+    function renderTaskCardHtml(t) {
+      const isChecked = batchState.selectedIds.has(t.taskId);
+      const isOpened = batchState.openedIds.has(t.taskId);
+      const isEditingUrl = batchState.editingUrlIds.has(t.taskId) || (!t.resolved && !t.noWebPublish);
+      const isDoneCat = t.category === 'published' || t.category === 'scheduled' || t.category === 'cancelled';
+
+      const rowCls = [
+        'task-row',
+        isChecked ? 'is-selected' : '',
+        !t.resolved && !t.noWebPublish ? 'is-warn' : '',
+        t.category === 'abnormal' || t.hasPlatformConflict ? 'is-warn' : '',
+        isDoneCat && !isChecked ? 'is-done' : '',
+      ]
+        .filter(Boolean)
+        .join(' ');
+
+      const catPillMap = {
+        pending: `<span class="pill pending">${escapeHtml(t.cStatus || 'C00未发布')}</span>`,
+        abnormal: `<span class="pill abnormal">⚠️ ${escapeHtml(t.cStatus || '异常')}</span>`,
+        scheduled: `<span class="pill scheduled">⏳ 已定时 ${escapeHtml(t.publishedAt || '')}</span>`,
+        published: `<span class="pill published">✅ 已发布 ${escapeHtml(t.publishedAt || '')}</span>`,
+        cancelled: `<span class="pill published">⚪ ${escapeHtml(t.cStatus || '已取消')}</span>`,
+      };
+      const catPill = catPillMap[t.category] || `<span class="pill">${escapeHtml(t.cStatus || '')}</span>`;
+      const conflictPill = t.hasPlatformConflict ? `<span class="pill conflict">⚠️ 同平台多号</span>` : '';
+      const openedPill = isOpened ? `<span class="pill pending">✓ 本次已打开</span>` : '';
+      const noWebPill = t.noWebPublish ? `<span class="pill">无PC后台</span>` : '';
+      const serialTag = t.cSerialNo ? `<span class="pill">${escapeHtml(t.cSerialNo)}</span>` : '';
+      const urlSrcTag =
+        t.urlSource === 'z3_field'
+          ? `<span class="pill">Z3表自定义</span>`
+          : t.urlSource === 'custom_config'
+            ? `<span class="pill">自定义映射</span>`
+            : '';
+
+      const platOptionsHtml = [
+        `<option value="">— 选择平台模板填充 URL —</option>`,
+        ...batchState.availablePlatforms.map(
+          (p) =>
+            `<option value="${escapeHtml(p.publishUrl)}" data-plat-key="${escapeHtml(p.key)}" data-plat-cn="${escapeHtml(
+              p.cn
+            )}" ${t.platformKey === p.key ? 'selected' : ''}>${escapeHtml(p.icon)} ${escapeHtml(p.cn)}</option>`
+        ),
+      ].join('');
+
+      const urlRowHtml = isEditingUrl
+        ? `<div class="task-url-row">
+            <select class="task-plat-select ppf-task-plat-sel" data-tid="${escapeHtml(t.taskId)}">${platOptionsHtml}</select>
+            <input type="text" class="task-url-input ppf-task-url-inp" data-tid="${escapeHtml(t.taskId)}" value="${escapeHtml(
+              t.publishUrl || ''
+            )}" placeholder="输入发布页链接，如 https://creator.xxx.com/publish" />
+            <button type="button" class="btn btn-sm ppf-task-save-map" data-tid="${escapeHtml(
+              t.taskId
+            )}" title="将该平台关键词与当前发布页链接保存到插件设置，今后自动识别">💾 记住平台</button>
+          </div>`
+        : t.publishUrl
+          ? `<div class="task-url-row" style="font-size:11.5px; color:#64748b;">
+              <span style="overflow:hidden; text-overflow:ellipsis; white-space:nowrap; max-width:520px;" title="${escapeHtml(
+                t.publishUrl
+              )}">🔗 ${escapeHtml(t.publishUrl)}</span>
+              <button type="button" class="btn btn-sm ppf-task-edit-url" data-tid="${escapeHtml(
+                t.taskId
+              )}" style="padding:2px 7px; font-size:11px;">修改链接</button>
+            </div>`
+          : t.unresolvedReason
+            ? `<div class="task-url-row" style="font-size:12px; color:#b45309;">ℹ️ ${escapeHtml(t.unresolvedReason)}</div>`
+            : '';
+
+      return `<div class="${rowCls}" data-tid="${escapeHtml(t.taskId)}">
+        <div class="task-main">
+          <input type="checkbox" class="ppf-task-chk" data-tid="${escapeHtml(t.taskId)}" ${isChecked ? 'checked' : ''} ${
+            !isValidHttpUrlFront(t.publishUrl) ? 'disabled title="请先为该任务选择平台或填写有效发布页链接"' : ''
+          } />
+          <span class="task-acct">${escapeHtml(t.icon || '🌐')} ${escapeHtml(t.accountName || t.platformCn)}</span>
+          ${catPill}${serialTag}${conflictPill}${urlSrcTag}${noWebPill}${openedPill}
+          ${
+            isValidHttpUrlFront(t.publishUrl)
+              ? `<button type="button" class="btn btn-sm ppf-task-open-one" data-tid="${escapeHtml(
+                  t.taskId
+                )}" style="margin-left:auto;">单开 →</button>`
+              : ''
+          }
+        </div>
+        ${urlRowHtml}
+      </div>`;
+    }
+
+    function renderBatchUI() {
+      const plan = batchState.plan;
+      const anomalies = [...(plan?.anomalies || [])];
+      if (batchState.queryError) {
+        anomalies.unshift({
+          code: 'QUERY_ERROR',
+          level: 'error',
+          blocking: true,
+          title: '查询飞书多维表失败',
+          detail: `${batchState.queryError}。可点击右上角「🔄 刷新飞书状态」重试，或直接在下方手动添加平台打开。`,
+        });
+      }
+      if (batchState.syncInfo?.localMissing) {
+        const hasCloud = Boolean(plan?.work?.hasCloudPack);
+        anomalies.push({
+          code: hasCloud ? 'LOCAL_MISSING_CLOUD_OK' : 'LOCAL_AND_CLOUD_MISSING',
+          level: hasCloud ? 'info' : 'warn',
+          blocking: !hasCloud,
+          title: hasCloud
+            ? '本机暂未同步作品目录（已启用飞书云端兜底）'
+            : '本机未找到作品目录，且飞书 B 表暂无云端发布包快照',
+          detail: hasCloud
+            ? '各平台发布页打开后将自动从飞书拉取云端发布包/通用文案（不含本地视频文件）。'
+            : '你仍可勾选打开各平台发布页，并在右侧面板手动粘贴发布包或选择本地目录。',
+        });
+      }
+
+      if (plan?.work && titleEl) {
+        titleEl.textContent = `📦 ${plan.work.title || launchProject || launchSlug || '多端批量发布'}`;
+      }
+      if (workMetaEl) {
+        if (plan?.work) {
+          const stTxt = plan.work.status || '未标状态';
+          const brTxt = plan.work.brand ? ` · ${plan.work.brand}` : '';
+          workMetaEl.innerHTML = `📋 飞书作品状态：<strong>${escapeHtml(stTxt)}${escapeHtml(brTxt)}</strong>`;
+        } else if (batchState.queryError) {
+          workMetaEl.innerHTML = `📋 飞书作品状态：<strong style="color:#dc2626;">查询失败</strong>`;
+        } else {
+          workMetaEl.innerHTML = `📋 飞书作品状态：<strong>${plan?.configured === false ? '未连接飞书' : '未匹配 B 表记录'}</strong>`;
+        }
+      }
+
+      if (anomaliesEl) {
+        anomaliesEl.innerHTML = anomalies
+          .map(
+            (a) =>
+              `<div class="anomaly-card ${a.level === 'error' ? 'err' : a.level === 'info' ? 'info' : ''}">
+                <div class="anomaly-title">${a.level === 'error' ? '🚨' : a.level === 'info' ? 'ℹ️' : '⚠️'} ${escapeHtml(
+                  a.title
+                )}</div>
+                <div>${escapeHtml(a.detail)}</div>
+              </div>`
+          )
+          .join('');
+      }
+
+      const activeTasks = batchState.tasks.filter((t) => t.category === 'pending' || t.category === 'abnormal');
+      const doneTasks = batchState.tasks.filter((t) => t.category !== 'pending' && t.category !== 'abnormal');
+      const selectedValidTasks = batchState.tasks.filter(
+        (t) => batchState.selectedIds.has(t.taskId) && isValidHttpUrlFront(t.publishUrl)
+      );
+      const hasAbnormal = batchState.tasks.some((t) => t.category === 'abnormal');
+      const suggestedBrand = plan?.suggestedBrandAccounts || [];
+
+      const quickPlatformsHtml = batchState.availablePlatforms
+        .map(
+          (p) =>
+            `<option value="${escapeHtml(p.publishUrl)}" data-plat-key="${escapeHtml(p.key)}" data-plat-cn="${escapeHtml(
+              p.cn
+            )}" data-icon="${escapeHtml(p.icon || '🌐')}">${escapeHtml(p.icon || '🌐')} ${escapeHtml(p.cn)}</option>`
+        )
+        .join('');
+
+      let htmlParts = [];
+
+      // 区块 1：待发布 & 异常待处理任务
+      htmlParts.push(`
+        <div style="display:flex; flex-direction:column; gap:10px; margin-bottom:14px;">
+          <div class="sec-hd">
+            <span>🎯 待发布与异常任务（${activeTasks.length}）</span>
+            <div class="sec-tools">
+              <button type="button" class="btn btn-sm" id="ppf-sel-pending">全选待发</button>
+              <button type="button" class="btn btn-sm" id="ppf-sel-unique-plat">每平台仅选1个</button>
+              ${hasAbnormal ? `<button type="button" class="btn btn-sm" id="ppf-sel-with-abnormal">含异常一起选</button>` : ''}
+              <button type="button" class="btn btn-sm" id="ppf-sel-none">全不选</button>
+            </div>
+          </div>
+          ${
+            activeTasks.length > 0
+              ? `<div class="task-list">${activeTasks.map(renderTaskCardHtml).join('')}</div>`
+              : `<div style="padding:14px; border-radius:10px; background:#f8fafc; border:1px solid #e2e8f0; font-size:13px; color:#475569;">
+                  当前没有处于「未发布」状态的 C 表任务。${
+                    doneTasks.length > 0 ? '你可以展开下方历史任务勾选补发，或临时追加平台打开。' : '你可以在下方从品牌账号或平台列表中勾选打开。'
+                  }
+                </div>`
+          }
+        </div>
+      `);
+
+      // 区块 2：无任务时，展示同品牌 Z3 运营中账号一键导入
+      if (batchState.tasks.length === 0 && suggestedBrand.length > 0) {
+        htmlParts.push(`
+          <div style="display:flex; flex-direction:column; gap:8px; margin-bottom:14px; padding:12px 14px; border-radius:11px; background:#f0fdfa; border:1px solid #99f6e4;">
+            <div class="sec-hd">
+              <span>⚡ 该品牌「${escapeHtml(plan?.work?.brand || '')}」运营中账号（尚未生成 C 表任务，可临时一键加入）</span>
+              <button type="button" class="btn btn-sm btn-primary" id="ppf-add-brand-accounts">➕ 全部加入本次打开</button>
+            </div>
+            <div style="display:flex; gap:6px; flex-wrap:wrap; font-size:12px; color:#115e59;">
+              ${suggestedBrand
+                .map((a) => `<span class="pill pending">${escapeHtml(a.icon || '🌐')} ${escapeHtml(a.accountName)}</span>`)
+                .join('')}
+            </div>
+          </div>
+        `);
+      }
+
+      // 区块 3：已发布 / 已定时 / 已取消任务折叠区（支持勾选补发）
+      if (doneTasks.length > 0) {
+        const autoOpenDetails = activeTasks.length === 0;
+        htmlParts.push(`
+          <details ${autoOpenDetails ? 'open' : ''} style="margin-bottom:14px;">
+            <summary>📁 已发布 / 已定时 / 已取消任务（${doneTasks.length} · 展开可勾选补发或重新编辑）</summary>
+            <div class="task-list" style="margin-top:8px;">
+              ${doneTasks.map(renderTaskCardHtml).join('')}
+            </div>
+          </details>
+        `);
+      }
+
+      // 区块 4：可扩展追加任意平台 / 自定义发布页 URL
+      htmlParts.push(`
+        <div style="display:flex; flex-direction:column; gap:8px; margin-bottom:14px;">
+          <div class="sec-hd"><span>➕ 追加其他平台或新增网站（兼容未来扩展）</span></div>
+          <div class="add-custom-box">
+            <select id="ppf-add-plat-sel" class="task-plat-select" style="min-width:140px;">
+              <option value="">选择内置/已存平台...</option>
+              ${quickPlatformsHtml}
+            </select>
+            <input type="text" id="ppf-add-plat-name" class="task-url-input" style="flex:0 1 150px;" placeholder="平台/账号名（如 TikTok）" />
+            <input type="text" id="ppf-add-plat-url" class="task-url-input" placeholder="发布页 URL（https://...）" />
+            <label class="chk-inline"><input type="checkbox" id="ppf-add-plat-remember" /> 记住该平台</label>
+            <button type="button" class="btn btn-sm btn-primary" id="ppf-add-plat-btn">➕ 加入列表</button>
+          </div>
+        </div>
+      `);
+
+      // 底部执行栏
+      htmlParts.push(`
+        <div class="footer-bar">
+          <label class="chk-inline">
+            <input type="checkbox" id="ppf-keep-page-chk" ${batchState.keepPageOpen ? 'checked' : ''} />
+            打开后保留此中转页（多批账号切换时推荐勾选）
+          </label>
+          <div style="display:flex; gap:8px; flex-wrap:wrap;">
+            <button type="button" class="btn btn-accent" id="ppf-batch-open-btn" ${
+              selectedValidTasks.length === 0 ? 'disabled' : ''
+            }>🚀 一键打开已选 ${selectedValidTasks.length} 个平台发布页</button>
+          </div>
+        </div>
+      `);
+
+      if (bodyEl) {
+        bodyEl.innerHTML = htmlParts.join('');
+      }
+
+      // 绑定任务复选框与编辑事件
+      bodyEl?.querySelectorAll('.ppf-task-chk').forEach((chk) => {
+        chk.addEventListener('change', () => {
+          cancelAutoCountdown();
+          batchState.autoOpenCancelled = true;
+          const tid = chk.getAttribute('data-tid');
+          if (chk.checked) batchState.selectedIds.add(tid);
+          else batchState.selectedIds.delete(tid);
+          renderBatchUI();
+        });
+      });
+
+      bodyEl?.querySelectorAll('.ppf-task-open-one').forEach((btn) => {
+        btn.addEventListener('click', () => {
+          const tid = btn.getAttribute('data-tid');
+          const task = batchState.tasks.find((t) => t.taskId === tid);
+          if (task) {
+            batchState.keepPageOpen = true;
+            persistTasksByPlatformAndOpen([task]);
+          }
+        });
+      });
+
+      bodyEl?.querySelectorAll('.ppf-task-edit-url').forEach((btn) => {
+        btn.addEventListener('click', () => {
+          cancelAutoCountdown();
+          batchState.autoOpenCancelled = true;
+          const tid = btn.getAttribute('data-tid');
+          batchState.editingUrlIds.add(tid);
+          renderBatchUI();
+        });
+      });
+
+      bodyEl?.querySelectorAll('.ppf-task-plat-sel').forEach((sel) => {
+        sel.addEventListener('change', () => {
+          cancelAutoCountdown();
+          const tid = sel.getAttribute('data-tid');
+          const task = batchState.tasks.find((t) => t.taskId === tid);
+          const opt = sel.options[sel.selectedIndex];
+          const url = sel.value;
+          if (task && isValidHttpUrlFront(url)) {
+            task.publishUrl = url;
+            task.resolved = true;
+            task.noWebPublish = false;
+            task.platformKey = opt?.getAttribute('data-plat-key') || task.platformKey;
+            task.platformCn = opt?.getAttribute('data-plat-cn') || task.platformCn;
+            batchState.selectedIds.add(task.taskId);
+            renderBatchUI();
+          }
+        });
+      });
+
+      bodyEl?.querySelectorAll('.ppf-task-url-inp').forEach((inp) => {
+        inp.addEventListener('input', () => {
+          cancelAutoCountdown();
+          const tid = inp.getAttribute('data-tid');
+          const task = batchState.tasks.find((t) => t.taskId === tid);
+          if (!task) return;
+          task.publishUrl = inp.value.trim();
+          const valid = isValidHttpUrlFront(task.publishUrl);
+          task.resolved = valid;
+          const rowChk = bodyEl.querySelector(`.ppf-task-chk[data-tid="${CSS.escape(tid)}"]`);
+          if (rowChk) {
+            rowChk.disabled = !valid;
+            if (valid && !batchState.selectedIds.has(tid)) {
+              batchState.selectedIds.add(tid);
+              rowChk.checked = true;
+            }
+          }
+          const openBtn = document.getElementById('ppf-batch-open-btn');
+          const cnt = batchState.tasks.filter(
+            (t) => batchState.selectedIds.has(t.taskId) && isValidHttpUrlFront(t.publishUrl)
+          ).length;
+          if (openBtn) {
+            openBtn.disabled = cnt === 0;
+            openBtn.textContent = `🚀 一键打开已选 ${cnt} 个平台发布页`;
+          }
+        });
+      });
+
+      bodyEl?.querySelectorAll('.ppf-task-save-map').forEach((btn) => {
+        btn.addEventListener('click', async () => {
+          const tid = btn.getAttribute('data-tid');
+          const task = batchState.tasks.find((t) => t.taskId === tid);
+          if (!task || !isValidHttpUrlFront(task.publishUrl)) {
+            setBanner('⚠️ 请先输入以 http:// 或 https:// 开头的有效发布页链接再保存', 'warn');
+            return;
+          }
+          const mapKey = task.platformRaw || (task.accountName.includes('·') ? task.accountName.split('·')[0].trim() : task.accountName);
+          try {
+            await sendExtMessage({
+              type: 'PPF_FEISHU_SAVE_PLATFORM_URL',
+              payload: { key: mapKey, url: task.publishUrl },
+            });
+            task.resolved = true;
+            task.urlSource = 'custom_config';
+            batchState.editingUrlIds.delete(tid);
+            batchState.selectedIds.add(tid);
+            setBanner(`✅ 已记住「${mapKey}」→ ${task.publishUrl}，今后遇到该平台将自动识别！`, 'ok');
+            renderBatchUI();
+          } catch (err) {
+            setBanner(`❌ 保存平台映射失败：${err?.message || err}`, 'err');
+          }
+        });
+      });
+
+      document.getElementById('ppf-sel-pending')?.addEventListener('click', () => {
+        cancelAutoCountdown();
+        batchState.selectedIds.clear();
+        for (const t of batchState.tasks) {
+          if (t.category === 'pending' && isValidHttpUrlFront(t.publishUrl)) {
+            batchState.selectedIds.add(t.taskId);
+          }
+        }
+        renderBatchUI();
+      });
+
+      document.getElementById('ppf-sel-unique-plat')?.addEventListener('click', () => {
+        cancelAutoCountdown();
+        batchState.selectedIds.clear();
+        const seen = new Set();
+        for (const t of batchState.tasks) {
+          if (t.category === 'pending' && isValidHttpUrlFront(t.publishUrl)) {
+            const pk = t.platformKey || t.accountName;
+            if (!seen.has(pk)) {
+              seen.add(pk);
+              batchState.selectedIds.add(t.taskId);
+            }
+          }
+        }
+        renderBatchUI();
+      });
+
+      document.getElementById('ppf-sel-with-abnormal')?.addEventListener('click', () => {
+        cancelAutoCountdown();
+        for (const t of batchState.tasks) {
+          if ((t.category === 'pending' || t.category === 'abnormal') && isValidHttpUrlFront(t.publishUrl)) {
+            batchState.selectedIds.add(t.taskId);
+          }
+        }
+        renderBatchUI();
+      });
+
+      document.getElementById('ppf-sel-none')?.addEventListener('click', () => {
+        cancelAutoCountdown();
+        batchState.selectedIds.clear();
+        renderBatchUI();
+      });
+
+      document.getElementById('ppf-add-brand-accounts')?.addEventListener('click', () => {
+        cancelAutoCountdown();
+        for (const a of suggestedBrand) {
+          const tid = `brand_${a.accountRecordId}`;
+          if (batchState.tasks.some((t) => t.taskId === tid)) continue;
+          batchState.tasks.push({
+            taskId: tid,
+            cRecordId: '',
+            cSerialNo: '',
+            bRecordId: plan?.work?.bRecordId || launchBId || '',
+            accountRecordId: a.accountRecordId,
+            accountName: a.accountName,
+            platformRaw: a.platformCn,
+            platformKey: a.platformKey,
+            platformCn: a.platformCn,
+            icon: a.icon || '🌐',
+            publishUrl: a.publishUrl || '',
+            urlSource: 'builtin',
+            resolved: Boolean(a.resolved && isValidHttpUrlFront(a.publishUrl)),
+            noWebPublish: false,
+            cStatus: '品牌运营中账号',
+            category: 'pending',
+            publishedAt: '',
+          });
+          if (isValidHttpUrlFront(a.publishUrl)) {
+            batchState.selectedIds.add(tid);
+          }
+        }
+        renderBatchUI();
+      });
+
+      const addSel = document.getElementById('ppf-add-plat-sel');
+      const addName = document.getElementById('ppf-add-plat-name');
+      const addUrl = document.getElementById('ppf-add-plat-url');
+      addSel?.addEventListener('change', () => {
+        const opt = addSel.options[addSel.selectedIndex];
+        if (addSel.value) {
+          if (addUrl) addUrl.value = addSel.value;
+          if (addName && !addName.value.trim()) addName.value = opt?.getAttribute('data-plat-cn') || '';
+        }
+      });
+
+      document.getElementById('ppf-add-plat-btn')?.addEventListener('click', async () => {
+        cancelAutoCountdown();
+        const url = String(addUrl?.value || '').trim();
+        const opt = addSel?.options?.[addSel.selectedIndex];
+        const name = String(addName?.value || '').trim() || opt?.getAttribute('data-plat-cn') || '自定义平台';
+        const platKey = opt?.getAttribute('data-plat-key') || `custom_${Date.now()}`;
+        const icon = opt?.getAttribute('data-icon') || '🧩';
+        const remember = Boolean(document.getElementById('ppf-add-plat-remember')?.checked);
+
+        if (!isValidHttpUrlFront(url)) {
+          setBanner('⚠️ 请输入有效的发布页 URL（必须以 http:// 或 https:// 开头）', 'warn');
+          return;
+        }
+        if (remember && IS_CHROME_EXT) {
+          try {
+            await sendExtMessage({ type: 'PPF_FEISHU_SAVE_PLATFORM_URL', payload: { key: name, url } });
+          } catch {
+            // ignore
+          }
+        }
+        const tid = `custom_${Date.now()}_${Math.floor(Math.random() * 1000)}`;
+        batchState.tasks.push({
+          taskId: tid,
+          cRecordId: '',
+          cSerialNo: '',
+          bRecordId: plan?.work?.bRecordId || launchBId || '',
+          accountRecordId: '',
+          accountName: name,
+          platformRaw: name,
+          platformKey: platKey,
+          platformCn: name,
+          icon,
+          publishUrl: url,
+          urlSource: remember ? 'custom_config' : 'manual',
+          resolved: true,
+          noWebPublish: false,
+          cStatus: '手动追加',
+          category: 'pending',
+          publishedAt: '',
+        });
+        batchState.selectedIds.add(tid);
+        setBanner(`✅ 已将「${name}」加入本次打开列表${remember ? '并永久记住该平台映射' : ''}`, 'ok');
+        renderBatchUI();
+      });
+
+      document.getElementById('ppf-keep-page-chk')?.addEventListener('change', (e) => {
+        batchState.keepPageOpen = Boolean(e.target.checked);
+      });
+
+      document.getElementById('ppf-batch-open-btn')?.addEventListener('click', () => {
+        const chosen = batchState.tasks.filter(
+          (t) => batchState.selectedIds.has(t.taskId) && isValidHttpUrlFront(t.publishUrl)
+        );
+        persistTasksByPlatformAndOpen(chosen);
+      });
+    }
+
+    async function loadPlanAndSchedule({ forceRefresh = true, allowAutoOpen = true } = {}) {
+      cancelAutoCountdown();
+      batchState.queryError = '';
+      setBanner('⏳ 正在拉取飞书最新发布任务并核对异常状态...', 'ok');
+
+      try {
+        if (!batchState.syncInfo) {
+          batchState.syncInfo = await syncBridgePackToExtensionStorage({
+            origin: location.origin,
+            launchSlug,
+            launchBId,
+          });
+        }
+      } catch {
+        batchState.syncInfo = { ok: false, localMissing: true, coverCount: 0, contentType: 'video', effSlug: launchSlug };
+      }
+
+      if (!IS_CHROME_EXT) {
+        batchState.queryError = '当前处于非 Chrome 扩展环境，无法直连飞书多维表查询未发布任务';
+        renderBatchUI();
+        setBanner('⚠️ 非扩展环境：请直接在下方手动添加或勾选平台打开', 'warn');
+        return;
+      }
+
+      try {
+        const resp = await sendExtMessage({
+          type: 'PPF_FEISHU_QUERY_BATCH_PLAN',
+          params: {
+            bRecordId: launchBId,
+            workSlug: batchState.syncInfo?.effSlug || launchSlug,
+            project: launchProject,
+            explicitSites,
+            explicitAccounts,
+            contentType: batchState.syncInfo?.contentType || 'video',
+            forceRefresh,
+          },
+        });
+        const plan = resp?.data || {};
+        batchState.plan = plan;
+        batchState.tasks = Array.isArray(plan.tasks) ? plan.tasks.map((t) => ({ ...t })) : [];
+        if (Array.isArray(plan.availablePlatforms) && plan.availablePlatforms.length > 0) {
+          batchState.availablePlatforms = plan.availablePlatforms;
+        }
+        batchState.selectedIds.clear();
+        for (const t of batchState.tasks) {
+          if (t.defaultSelected && isValidHttpUrlFront(t.publishUrl)) {
+            batchState.selectedIds.add(t.taskId);
+          }
+        }
+        // 遇到同平台多账号冲突时，默认勾选「保留中转页」方便用户分批操作
+        if ((plan.anomalies || []).some((a) => a.code === 'DUPLICATE_PLATFORM_ACCOUNTS')) {
+          batchState.keepPageOpen = true;
+        }
+
+        renderBatchUI();
+
+        const localAndCloudBothMissing = Boolean(batchState.syncInfo?.localMissing && !plan?.work?.hasCloudPack);
+        const shouldAutoOpen =
+          allowAutoOpen &&
+          !forceConfirmAttr &&
+          !batchState.autoOpenCancelled &&
+          plan.recommendedAction === 'auto_open' &&
+          !localAndCloudBothMissing &&
+          batchState.selectedIds.size > 0;
+
+        if (shouldAutoOpen) {
+          const chosen = batchState.tasks.filter(
+            (t) => batchState.selectedIds.has(t.taskId) && isValidHttpUrlFront(t.publishUrl)
+          );
+          const namesPreview = chosen.map((t) => t.platformCn || t.accountName).join(' / ');
+          let remainMs = 1200;
+          const updateCountdownBanner = () => {
+            const sec = (remainMs / 1000).toFixed(1);
+            setBanner(
+              `🚀 检测全部正常！即将一次性打开 ${chosen.length} 个未发布平台（${namesPreview}）... (${sec}s)`,
+              'ok',
+              `<button type="button" class="btn btn-sm" id="ppf-cancel-auto-btn">✋ 暂停并手动选择</button>
+               <button type="button" class="btn btn-sm btn-primary" id="ppf-open-now-btn">⚡ 立即打开</button>`
+            );
+            document.getElementById('ppf-cancel-auto-btn')?.addEventListener('click', () => {
+              cancelAutoCountdown();
+              batchState.autoOpenCancelled = true;
+              setBanner('✋ 已暂停自动打开，你可以在下方自由勾选、调整链接或增删平台后再打开。', 'warn');
+            });
+            document.getElementById('ppf-open-now-btn')?.addEventListener('click', () => {
+              persistTasksByPlatformAndOpen(chosen);
+            });
+          };
+          updateCountdownBanner();
+          countdownTimer = setInterval(() => {
+            remainMs -= 200;
+            if (remainMs <= 0) {
+              cancelAutoCountdown();
+              persistTasksByPlatformAndOpen(chosen);
+            } else {
+              updateCountdownBanner();
+            }
+          }, 200);
+        } else {
+          const chosenCount = batchState.tasks.filter(
+            (t) => batchState.selectedIds.has(t.taskId) && isValidHttpUrlFront(t.publishUrl)
+          ).length;
+          if (forceConfirmAttr || plan.batchConfirmAlways) {
+            setBanner(`🧭 已就绪（共预选 ${chosenCount} 个待发平台）：确认无误后点击下方按钮一键打开。`, 'ok');
+          } else {
+            setBanner(
+              `⚠️ 检测到需确认项或异常（已暂停自动跳转）：请在下方查看原因并手动勾选要打开的平台。`,
+              'warn'
+            );
+          }
+        }
+      } catch (err) {
+        batchState.queryError = String(err?.message || err);
+        renderBatchUI();
+        setBanner(`❌ 飞书查询异常，已暂停自动打开：${batchState.queryError}`, 'err');
+      }
+    }
+
+    if (refreshBtn) {
+      refreshBtn.addEventListener('click', () => {
+        batchState.autoOpenCancelled = true;
+        loadPlanAndSchedule({ forceRefresh: true, allowAutoOpen: false });
+      });
+    }
+
+    await loadPlanAndSchedule({ forceRefresh: true, allowAutoOpen: true });
   }
 
   // ==================== Cutcheck 在线审片页 (cutcheck-alpha.vercel.app) 无感本机视频喂入器（零侧边栏干扰） ====================

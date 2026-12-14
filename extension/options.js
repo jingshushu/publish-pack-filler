@@ -2,6 +2,7 @@
 
 let currentConfig = null;
 let discoveredTables = [];
+let customPlatformsDraft = {};
 
 const STORAGE_KEY_DEVICE_ID = 'ppf_device_id_v1';
 const FEISHU_FEEDBACK_FORM_URL = 'https://my.feishu.cn/share/base/shrcnRMlf6gosr0Werh6Oazu3Q9';
@@ -127,8 +128,47 @@ function populateTableSelects(tables, selected = {}) {
   }
 }
 
+function renderCustomPlatformsList() {
+  const wrap = document.getElementById('custom-platforms-list');
+  if (!wrap) return;
+  const entries = Object.entries(customPlatformsDraft || {});
+  if (!entries.length) {
+    wrap.innerHTML = `<div class="desc" style="padding:8px 10px; background:#f8fafc; border-radius:8px;">暂无自定义平台覆盖（默认已内置 12 个主流平台；也可在中转页遇到新平台时一键点击「💾 记住平台」自动收录至此）。</div>`;
+    return;
+  }
+  wrap.innerHTML = '';
+  for (const [k, v] of entries) {
+    const urlStr = typeof v === 'string' ? v : String(v?.url || '');
+    const row = document.createElement('div');
+    row.className = 'row';
+    row.style.cssText = 'padding:7px 10px; background:#f8fafc; border:1px solid rgba(31,35,41,0.08); border-radius:8px; justify-content:space-between;';
+    const info = document.createElement('div');
+    info.style.cssText = 'font-size:12.5px; word-break:break-all; flex:1;';
+    const strong = document.createElement('strong');
+    strong.textContent = k;
+    const sep = document.createTextNode(' → ');
+    const codeEl = document.createElement('code');
+    codeEl.textContent = urlStr;
+    info.appendChild(strong);
+    info.appendChild(sep);
+    info.appendChild(codeEl);
+    const delBtn = document.createElement('button');
+    delBtn.type = 'button';
+    delBtn.textContent = '删除';
+    delBtn.style.cssText = 'padding:4px 9px; font-size:12px; color:#be123c;';
+    delBtn.addEventListener('click', () => {
+      delete customPlatformsDraft[k];
+      renderCustomPlatformsList();
+    });
+    row.appendChild(info);
+    row.appendChild(delBtn);
+    wrap.appendChild(row);
+  }
+}
+
 function fillFormFromConfig(cfg) {
   currentConfig = cfg;
+  customPlatformsDraft = { ...(cfg.customPlatforms || {}) };
   document.getElementById('auth-type').value = cfg.authType || 'app';
   document.getElementById('api-domain').value = cfg.apiDomain || 'https://open.feishu.cn';
   document.getElementById('base-url').value = cfg.baseUrl || cfg.baseToken || '';
@@ -138,6 +178,11 @@ function fillFormFromConfig(cfg) {
   document.getElementById('status-sync-mode').value = cfg.statusSyncMode || 'auto';
   document.getElementById('schema-mode').value = cfg.schemaMode || 'multi_table';
   document.getElementById('min-gap-hours').value = cfg.minGapHours ?? 6;
+  const confirmSel = document.getElementById('batch-confirm-always');
+  if (confirmSel) confirmSel.value = cfg.batchConfirmAlways ? '1' : '0';
+  const maxTabsInp = document.getElementById('batch-max-auto-tabs');
+  if (maxTabsInp) maxTabsInp.value = cfg.batchMaxAutoTabs ?? 6;
+  renderCustomPlatformsList();
 
   populateTableSelects(discoveredTables, cfg.tables || {});
 
@@ -154,6 +199,8 @@ function fillFormFromConfig(cfg) {
   document.getElementById('fm-pub-body').value = cfg.fieldMap?.publishes?.body || '正文';
   document.getElementById('fm-pub-tags').value = cfg.fieldMap?.publishes?.tags || '话题标签';
   document.getElementById('fm-pub-url').value = cfg.fieldMap?.publishes?.postUrl || '发布内容链接';
+  const accPubUrlInp = document.getElementById('fm-acc-publish-url');
+  if (accPubUrlInp) accPubUrlInp.value = cfg.fieldMap?.accounts?.publishUrl || '发布页链接';
 
   document.getElementById('st-pub-pending').value = cfg.statusValues?.pubPending || 'C00未发布';
   document.getElementById('st-pub-scheduled').value = cfg.statusValues?.pubScheduled || 'C21已发布';
@@ -177,6 +224,9 @@ function readFormToConfig() {
     statusSyncMode: document.getElementById('status-sync-mode').value || 'auto',
     schemaMode: document.getElementById('schema-mode').value,
     minGapHours: Number(document.getElementById('min-gap-hours').value || 6),
+    batchConfirmAlways: document.getElementById('batch-confirm-always')?.value === '1',
+    batchMaxAutoTabs: Number(document.getElementById('batch-max-auto-tabs')?.value || 6),
+    customPlatforms: { ...(customPlatformsDraft || {}) },
     tables: {
       accounts: document.getElementById('tbl-accounts').value,
       works: document.getElementById('tbl-works').value,
@@ -184,6 +234,10 @@ function readFormToConfig() {
     },
     fieldMap: {
       ...(base.fieldMap || {}),
+      accounts: {
+        ...(base.fieldMap?.accounts || {}),
+        publishUrl: document.getElementById('fm-acc-publish-url')?.value.trim() || '发布页链接',
+      },
       works: {
         ...(base.fieldMap?.works || {}),
         title: document.getElementById('fm-work-title').value.trim(),
@@ -224,6 +278,26 @@ document.addEventListener('DOMContentLoaded', async () => {
   }
 
   document.getElementById('auth-type').addEventListener('change', toggleAuthFields);
+
+  document.getElementById('btn-add-custom-plat')?.addEventListener('click', () => {
+    const keyInp = document.getElementById('new-plat-key');
+    const urlInp = document.getElementById('new-plat-url');
+    const k = String(keyInp?.value || '').trim();
+    const u = String(urlInp?.value || '').trim();
+    if (!k) {
+      showMessage('⚠️ 请填写平台名称或账号关键词', true);
+      return;
+    }
+    if (!/^https?:\/\/[^\s]+$/i.test(u)) {
+      showMessage('⚠️ 发布页链接必须以 http:// 或 https:// 开头', true);
+      return;
+    }
+    customPlatformsDraft[k] = u;
+    if (keyInp) keyInp.value = '';
+    if (urlInp) urlInp.value = '';
+    renderCustomPlatformsList();
+    showMessage(`✅ 已添加「${k}」→ ${u}（记得点击上方「💾 保存当前设置」生效）`);
+  });
 
   document.getElementById('btn-discover').addEventListener('click', async () => {
     try {
